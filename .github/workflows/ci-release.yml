@@ -7,17 +7,20 @@ on:
   pull_request:
     branches: [ main ]
 
+env:
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             artifact: hyperdrop-macos-arm64
             bin: hyperdrop
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: hyperdrop-macos-x64
             bin: hyperdrop
@@ -44,8 +47,8 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --workspace --exclude hyperdrop
+      - name: Run workspace unit tests
+        run: cargo test --workspace
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}

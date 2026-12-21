@@ -98,6 +98,10 @@ pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
 }
 
+pub fn history_file() -> PathBuf {
+    data_dir().join("history.json")
+}
+
 pub fn default_receive_dir() -> PathBuf {
     directories::UserDirs::new()
         .and_then(|u| u.download_dir().map(|p| p.to_path_buf()))

@@ -1,34 +1,71 @@
-//! Visual theme, color palette, CJK font loading, and selectively bundled Lucide icon assets.
+//! NekoDrop-inspired Fluent theme palette, user-selectable accent colors,
+//! CJK system font resolution, and selectively bundled Lucide SVG icons.
 use gpui_kit::{
     App, AssetSource, Hsla, Result, SharedString, Window, WindowAppearance,
     assets::{Assets as BaseAssets, IconName as LucideIcon, icon_assets},
-    component::{Theme, ThemeMode},
-    rgb,
+    component::{Colorize as _, Theme, ThemeMode},
+    px, rgb,
 };
-use hyperdrop_core::config::ThemePreference;
-use std::borrow::Cow;
+use hyperdrop_core::config::{AccentColor, ThemePreference};
+use std::{
+    borrow::Cow,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-// Bundle only the extra Lucide icons we use alongside gpui-component's default Assets.
 icon_assets!(
     ExtraIcons,
     [
-        Smartphone,
-        Tablet,
-        Laptop,
-        Send,
-        QrCode,
-        Upload,
-        Wifi,
+        Activity,
+        ArrowDownLeft,
+        ArrowUpRight,
+        Check,
+        ChevronRight,
+        CircleAlert,
+        CircleCheck,
         Clipboard,
-        LogOut,
-        ShieldCheck,
-        Sparkles,
-        MonitorSmartphone,
+        ClipboardPaste,
+        Clock,
+        Copy,
         Download,
+        ExternalLink,
+        File,
+        FileText,
+        Folder,
+        FolderOpen,
+        House,
+        Info,
+        Laptop,
+        List,
+        LogOut,
+        Menu,
+        Minus,
+        Monitor,
+        Moon,
+        PanelLeft,
+        Plus,
+        QrCode,
+        Radar,
+        RefreshCw,
+        Send,
+        Settings,
+        ShieldCheck,
+        SlidersHorizontal,
+        Smartphone,
+        Sun,
+        Tablet,
+        Trash,
+        TriangleAlert,
+        Upload,
+        User,
+        Wifi,
+        WindowClose,
+        WindowMinimize,
+        X,
+        Zap,
     ]
 );
 
-/// Combined AssetSource serving gpui-component's default icons plus our app-specific Lucide icons.
+/// Combined AssetSource serving gpui-component defaults plus HyperDrop's Lucide icons.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppAssets;
 
@@ -51,31 +88,33 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// Re-export the Lucide icon enum for semantic usage across screens and modals.
 pub type AppIcon = LucideIcon;
 
-/// Helper to convert an AppIcon into a gpui-component `Icon` element.
 pub fn icon(name: AppIcon) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::empty().path(name.path())
 }
 
-/// Semantic color tokens tuned for Xiaomi HyperConnect Light & Dark themes.
+/// Fluent surface & accent token set inspired by NekoDrop's GPUI desktop client.
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,
-    pub bg: Hsla,
-    pub surface: Hsla,
-    pub surface_hover: Hsla,
-    pub surface_subtle: Hsla,
+    pub radius: f32,
+    pub canvas_bg: Hsla,
+    pub sidebar_bg: Hsla,
+    pub card_bg: Hsla,
+    pub card_hover: Hsla,
+    pub card_subtle: Hsla,
     pub border: Hsla,
     pub divider: Hsla,
+    pub radar_ring: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
-    pub brand: Hsla,
-    pub brand_hover: Hsla,
-    pub brand_soft: Hsla,
-    pub brand_border: Hsla,
+    pub accent: Hsla,
+    pub accent_hover: Hsla,
+    pub accent_soft: Hsla,
+    pub accent_border: Hsla,
+    pub accent_fg: Hsla,
     pub green: Hsla,
     pub green_soft: Hsla,
     pub green_border: Hsla,
@@ -86,57 +125,86 @@ pub struct Palette {
     pub red: Hsla,
     pub red_soft: Hsla,
     pub red_border: Hsla,
-    pub scrim: Hsla,
 }
 
 impl Palette {
-    pub fn for_dark(is_dark: bool) -> Self {
+    pub fn build(is_dark: bool, accent_kind: AccentColor, card_radius: u8) -> Self {
+        let radius = card_radius.clamp(6, 20) as f32;
+        let accent: Hsla = rgb(accent_kind.rgb_hex(is_dark)).into();
+        let accent_hover = if is_dark {
+            accent.lighten(0.08)
+        } else {
+            accent.darken(0.08)
+        };
+        let accent_soft = if is_dark {
+            accent.opacity(0.18)
+        } else {
+            accent.opacity(0.11)
+        };
+        let accent_border = if is_dark {
+            accent.opacity(0.42)
+        } else {
+            accent.opacity(0.32)
+        };
+        let accent_fg: Hsla = if is_dark && matches!(accent_kind, AccentColor::Graphite) {
+            rgb(0x0F172A).into()
+        } else {
+            rgb(0xFFFFFF).into()
+        };
+
         if is_dark {
             Self {
                 is_dark: true,
-                bg: rgb(0x0F172A).into(),
-                surface: rgb(0x162033).into(),
-                surface_hover: rgb(0x1E293B).into(),
-                surface_subtle: rgb(0x1E293B).into(),
-                border: rgb(0x273549).into(),
-                divider: rgb(0x233146).into(),
-                text_primary: rgb(0xF8FAFC).into(),
-                text_secondary: rgb(0xCBD5E1).into(),
-                text_muted: rgb(0x94A3B8).into(),
-                brand: rgb(0x3B82F6).into(),
-                brand_hover: rgb(0x2563EB).into(),
-                brand_soft: Hsla::from(rgb(0x1D4ED8)).opacity(0.20),
-                brand_border: Hsla::from(rgb(0x60A5FA)).opacity(0.35),
+                radius,
+                canvas_bg: rgb(0x111622).into(),
+                sidebar_bg: rgb(0x0D121C).into(),
+                card_bg: rgb(0x182030).into(),
+                card_hover: rgb(0x202A3E).into(),
+                card_subtle: rgb(0x141B29).into(),
+                border: rgb(0x263246).into(),
+                divider: rgb(0x1F2A3C).into(),
+                radar_ring: Hsla::from(rgb(0x64748B)).opacity(0.28),
+                text_primary: rgb(0xF3F6FA).into(),
+                text_secondary: rgb(0xB8C3D4).into(),
+                text_muted: rgb(0x7E8DA3).into(),
+                accent,
+                accent_hover,
+                accent_soft,
+                accent_border,
+                accent_fg,
                 green: rgb(0x22C55E).into(),
                 green_soft: Hsla::from(rgb(0x15803D)).opacity(0.22),
-                green_border: Hsla::from(rgb(0x4ADE80)).opacity(0.30),
+                green_border: Hsla::from(rgb(0x4ADE80)).opacity(0.32),
                 green_text: rgb(0x86EFAC).into(),
                 amber: rgb(0xFBBF24).into(),
                 amber_soft: Hsla::from(rgb(0xB45309)).opacity(0.22),
-                amber_border: Hsla::from(rgb(0xFCD34D)).opacity(0.30),
+                amber_border: Hsla::from(rgb(0xFCD34D)).opacity(0.32),
                 red: rgb(0xF87171).into(),
                 red_soft: Hsla::from(rgb(0xB91C1C)).opacity(0.22),
-                red_border: Hsla::from(rgb(0xFCA5A5)).opacity(0.30),
-                scrim: Hsla::from(rgb(0x020617)).opacity(0.62),
+                red_border: Hsla::from(rgb(0xFCA5A5)).opacity(0.32),
             }
         } else {
             Self {
                 is_dark: false,
-                bg: rgb(0xFFFFFF).into(),
-                surface: rgb(0xF8FAFC).into(),
-                surface_hover: rgb(0xF1F5F9).into(),
-                surface_subtle: rgb(0xF1F5F9).into(),
-                border: rgb(0xE2E8F0).into(),
-                divider: rgb(0xE8EEF5).into(),
-                text_primary: rgb(0x0F172A).into(),
-                text_secondary: rgb(0x475569).into(),
-                text_muted: rgb(0x64748B).into(),
-                brand: rgb(0x1877F2).into(),
-                brand_hover: rgb(0x1162CE).into(),
-                brand_soft: rgb(0xEFF6FF).into(),
-                brand_border: rgb(0xBFDBFE).into(),
+                radius,
+                canvas_bg: rgb(0xF3F5F9).into(),
+                sidebar_bg: rgb(0xECEFF5).into(),
+                card_bg: rgb(0xFDFDFE).into(),
+                card_hover: rgb(0xF5F7FA).into(),
+                card_subtle: rgb(0xF1F4F8).into(),
+                border: rgb(0xE0E4EA).into(),
+                divider: rgb(0xE8ECF2).into(),
+                radar_ring: Hsla::from(rgb(0x94A3B8)).opacity(0.34),
+                text_primary: rgb(0x111827).into(),
+                text_secondary: rgb(0x4B5563).into(),
+                text_muted: rgb(0x7C8594).into(),
+                accent,
+                accent_hover,
+                accent_soft,
+                accent_border,
+                accent_fg,
                 green: rgb(0x16A34A).into(),
-                green_soft: rgb(0xE6F7ED).into(),
+                green_soft: rgb(0xE6F6EC).into(),
                 green_border: rgb(0xBBE6CC).into(),
                 green_text: rgb(0x15803D).into(),
                 amber: rgb(0xB45309).into(),
@@ -145,7 +213,6 @@ impl Palette {
                 red: rgb(0xDC2626).into(),
                 red_soft: rgb(0xFEF2F2).into(),
                 red_border: rgb(0xFECACA).into(),
-                scrim: Hsla::from(rgb(0x0F172A)).opacity(0.34),
             }
         }
     }
@@ -162,8 +229,13 @@ pub fn resolve_is_dark(pref: ThemePreference, appearance: Option<WindowAppearanc
     }
 }
 
-/// Apply theme mode, HyperConnect brand primary color, and preferred CJK font family.
-pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_theme(
+    pref: ThemePreference,
+    accent: AccentColor,
+    card_radius: u8,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     let appearance = window.as_ref().map(|w| w.appearance());
     let is_dark = resolve_is_dark(pref, appearance);
     let mode = if is_dark {
@@ -173,23 +245,26 @@ pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut 
     };
     Theme::change(mode, window, cx);
 
-    let pal = Palette::for_dark(is_dark);
+    let pal = Palette::build(is_dark, accent, card_radius);
     let font = preferred_ui_font();
     let theme = Theme::global_mut(cx);
     theme.font_family = font.into();
-    theme.colors.primary = pal.brand;
-    theme.colors.primary_hover = pal.brand_hover;
-    theme.colors.primary_active = pal.brand_hover;
-    theme.colors.background = pal.bg;
+    theme.radius = px((pal.radius - 2.0).max(6.0));
+    theme.radius_lg = px(pal.radius);
+    theme.colors.primary = pal.accent;
+    theme.colors.primary_hover = pal.accent_hover;
+    theme.colors.primary_active = pal.accent_hover;
+    theme.colors.primary_foreground = pal.accent_fg;
+    theme.colors.background = pal.canvas_bg;
     theme.colors.border = pal.border;
-    theme.colors.muted = pal.surface;
+    theme.colors.muted = pal.card_subtle;
     theme.colors.muted_foreground = pal.text_muted;
-    theme.colors.secondary = pal.surface_subtle;
-    theme.colors.secondary_hover = pal.surface_hover;
+    theme.colors.secondary = pal.card_subtle;
+    theme.colors.secondary_hover = pal.card_hover;
 }
 
-/// Prefer installed MiSans, falling back gracefully to native macOS/Windows system CJK fonts.
-fn preferred_ui_font() -> &'static str {
+/// Prefer MiSans if installed, falling back gracefully to native Windows / macOS CJK UI fonts.
+pub fn preferred_ui_font() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         if std::path::Path::new(r"C:\Windows\Fonts\MiSans-Regular.otf").exists()
@@ -212,4 +287,52 @@ fn preferred_ui_font() -> &'static str {
     {
         "Noto Sans CJK SC"
     }
+}
+
+pub fn device_icon(device_type: u32) -> AppIcon {
+    match device_type {
+        1 => AppIcon::Smartphone,
+        2 => AppIcon::Tablet,
+        _ => AppIcon::Laptop,
+    }
+}
+
+pub fn device_kind_label(device_type: u32) -> &'static str {
+    match device_type {
+        1 => "手机",
+        2 => "平板",
+        _ => "设备",
+    }
+}
+
+pub fn format_relative_time(timestamp_secs: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(timestamp_secs);
+    let diff = now.saturating_sub(timestamp_secs);
+    if diff < 60 {
+        "刚刚".into()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小时前", diff / 3600)
+    } else {
+        format!("{} 天前", diff / 86400)
+    }
+}
+
+pub fn build_demo_qr_png() -> Option<Vec<u8>> {
+    use qrcode::QrCode;
+    let code = QrCode::new(b"https://hyperdrop.example.invalid/demo-login").ok()?;
+    let img = code
+        .render::<image::Luma<u8>>()
+        .min_dimensions(240, 240)
+        .quiet_zone(true)
+        .build();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(img)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .ok()?;
+    Some(buf.into_inner())
 }

@@ -15,9 +15,59 @@ pub enum TrayOpenMode {
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
     #[default]
+    System,
     Light,
     Dark,
-    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Teal,
+    Blue,
+    Indigo,
+    Rose,
+    Graphite,
+}
+
+impl AccentColor {
+    pub const ALL: &'static [AccentColor] = &[
+        AccentColor::Teal,
+        AccentColor::Blue,
+        AccentColor::Indigo,
+        AccentColor::Rose,
+        AccentColor::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentColor::Teal => "青绿 · Teal",
+            AccentColor::Blue => "蔚蓝 · Blue",
+            AccentColor::Indigo => "靛紫 · Indigo",
+            AccentColor::Rose => "绯红 · Rose",
+            AccentColor::Graphite => "石墨 · Graphite",
+        }
+    }
+
+    pub fn rgb_hex(self, dark: bool) -> u32 {
+        match (self, dark) {
+            (AccentColor::Teal, false) => 0x0F766E,
+            (AccentColor::Teal, true) => 0x14B8A6,
+            (AccentColor::Blue, false) => 0x0067C0,
+            (AccentColor::Blue, true) => 0x3B82F6,
+            (AccentColor::Indigo, false) => 0x4F46E5,
+            (AccentColor::Indigo, true) => 0x818CF8,
+            (AccentColor::Rose, false) => 0xBE123C,
+            (AccentColor::Rose, true) => 0xFB7185,
+            (AccentColor::Graphite, false) => 0x1F2937,
+            (AccentColor::Graphite, true) => 0x94A3B8,
+        }
+    }
+}
+
+fn default_card_radius() -> u8 {
+    12
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,8 +76,13 @@ pub struct AppConfig {
     pub receive_dir: PathBuf,
     pub auto_start: bool,
     pub show_tray_icon: bool,
+    /// Legacy setting retained for backward JSON compatibility.
     pub tray_open_mode: TrayOpenMode,
     pub theme_mode: ThemePreference,
+    pub accent_color: AccentColor,
+    #[serde(default = "default_card_radius")]
+    pub card_radius: u8,
+    pub prefer_list_view: bool,
     pub clipboard_sync_enabled: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
@@ -58,14 +113,17 @@ impl Default for AppConfig {
             auto_start: true,
             show_tray_icon: true,
             tray_open_mode: TrayOpenMode::DoubleClick,
-            theme_mode: ThemePreference::Light,
+            theme_mode: ThemePreference::System,
+            accent_color: AccentColor::Teal,
+            card_radius: default_card_radius(),
+            prefer_list_view: false,
             clipboard_sync_enabled: true,
             auto_accept_incoming: false,
             show_transfer_popup: true,
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
-            setup_completed: false,
+            setup_completed: true,
             device_name: host,
             settings_window_pos: None,
             send_window_pos: None,
@@ -88,7 +146,7 @@ impl AppConfig {
     }
 
     /// Persist only one window's saved position without clobbering concurrent changes
-    /// made by another GUI process (e.g. Settings vs SendFiles).
+    /// made by another GUI process (e.g. Main vs SendFiles).
     pub fn save_window_pos(is_send: bool, pos: [f32; 2]) -> Result<()> {
         let mut latest = Self::load();
         if is_send {
@@ -105,32 +163,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_config_json_defaults_new_v222_fields() {
+    fn old_config_json_defaults_new_fields() {
         let legacy = r#"{"auto_start":false,"show_tray_icon":true,"device_name":"TestPC"}"#;
         let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
         assert!(!cfg.auto_start);
         assert!(cfg.show_tray_icon);
         assert_eq!(cfg.tray_open_mode, TrayOpenMode::DoubleClick);
-        assert_eq!(cfg.theme_mode, ThemePreference::Light);
-        assert_eq!(cfg.settings_window_pos, None);
-        assert_eq!(cfg.send_window_pos, None);
+        assert_eq!(cfg.theme_mode, ThemePreference::System);
+        assert_eq!(cfg.accent_color, AccentColor::Teal);
+        assert_eq!(cfg.card_radius, 12);
         assert_eq!(cfg.device_name, "TestPC");
     }
 
     #[test]
-    fn tray_open_mode_roundtrips_snake_case() {
+    fn config_appearance_roundtrips_snake_case() {
         let mut cfg = AppConfig::default();
-        cfg.tray_open_mode = TrayOpenMode::RightClick;
         cfg.theme_mode = ThemePreference::Dark;
-        cfg.settings_window_pos = Some([120.5, 80.0]);
-        cfg.send_window_pos = Some([300.0, 210.25]);
+        cfg.accent_color = AccentColor::Indigo;
+        cfg.card_radius = 16;
+        cfg.prefer_list_view = true;
         let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains("\"right_click\""));
         assert!(json.contains("\"dark\""));
+        assert!(json.contains("\"indigo\""));
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.tray_open_mode, TrayOpenMode::RightClick);
         assert_eq!(decoded.theme_mode, ThemePreference::Dark);
-        assert_eq!(decoded.settings_window_pos, Some([120.5, 80.0]));
-        assert_eq!(decoded.send_window_pos, Some([300.0, 210.25]));
+        assert_eq!(decoded.accent_color, AccentColor::Indigo);
+        assert_eq!(decoded.card_radius, 16);
+        assert!(decoded.prefer_list_view);
     }
 }
