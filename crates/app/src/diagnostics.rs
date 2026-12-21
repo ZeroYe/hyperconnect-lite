@@ -1,5 +1,5 @@
 //! On-demand log & environment analyzer for user self-diagnosis and privacy-safe feedback.
-use mi_core::{AppConfig, paths};
+use hyperdrop_core::{AppConfig, paths};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -65,7 +65,7 @@ impl DiagnosticReport {
     pub fn to_feedback_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "### 小米互联轻量版日志诊断报告 (v{})\n\n",
+            "### HyperDrop（澎湃快传）日志诊断报告 (v{})\n\n",
             self.app_version
         ));
         out.push_str(&format!("- 诊断时间：{}\n", self.generated_at));
@@ -360,7 +360,7 @@ pub fn analyze_log_text(
             count: tcp_rx_timeouts,
             evidence: ev_tcp_rx,
             cause: "手机/平板无法连回电脑随机开放的 TCP 数据端口，通常是 Windows 防火墙/杀软拦截、对端开启代理/VPN，或路由器开启了 AP 隔离。".into(),
-            suggestion: "在 Windows 防火墙中仅针对 mi-hyperconnect.exe 放行「专用网络 / 本地子网」入站连接；对端关闭代理或启用绕过局域网（192.168.0.0/16）。".into(),
+            suggestion: "在 Windows 防火墙中仅针对 hyperdrop.exe 放行「专用网络 / 本地子网」入站连接；对端关闭代理或启用绕过局域网（192.168.0.0/16）。".into(),
         });
     }
     if tcp_tx_timeouts > 0 {
@@ -475,7 +475,7 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
     }
 
     // 2. Check active IPv4 interfaces for proxy TUN / virtual adapters
-    if let Ok(ifaces) = mi_core::discovery::interfaces() {
+    if let Ok(ifaces) = hyperdrop_core::discovery::interfaces() {
         let summary: Vec<String> = ifaces
             .iter()
             .map(|i| format!("{} ({})", i.name, i.address))
@@ -543,13 +543,13 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
             env_notes.push("原版小米互联服务冲突检查：未检测到残留运行".into());
         }
         match has_windows_firewall_rule() {
-            Some(true) => env_notes.push("Windows 防火墙规则：已检测到 mi-hyperconnect 放行规则".into()),
+            Some(true) => env_notes.push("Windows 防火墙规则：已检测到 HyperDrop 放行规则".into()),
             Some(false) => {
                 extra_issues.push(DiagnosticIssue {
                     severity: Severity::Warn,
-                    title: "未检测到 mi-hyperconnect 防火墙入站放行规则".into(),
+                    title: "未检测到 HyperDrop 防火墙入站放行规则".into(),
                     count: 1,
-                    evidence: "netsh advfirewall 未检索到包含 mi-hyperconnect 的规则".into(),
+                    evidence: "netsh advfirewall 未检索到包含 hyperdrop 的规则".into(),
                     cause: "若 Windows 防火墙启用且网络为默认拒绝入站，手机/平板向电脑发文件时 TCP 连接可能超时。".into(),
                     suggestion: "在管理员 PowerShell 中仅针对本程序添加「专用网络 / 本地子网」TCP/UDP 入站允许规则（无需关闭全局防火墙）。".into(),
                 });
@@ -594,20 +594,24 @@ fn detect_official_services() -> Option<Vec<String>> {
 fn has_windows_firewall_rule() -> Option<bool> {
     let stdout = run_hidden_cmd("netsh", &["advfirewall", "firewall", "show", "rule", "name=all"])?;
     let lower = stdout.to_ascii_lowercase();
-    Some(lower.contains("mi-hyperconnect") || lower.contains("mihyperconnect"))
+    Some(
+        lower.contains("hyperdrop")
+            || lower.contains("mi-hyperconnect")
+            || lower.contains("mihyperconnect"),
+    )
 }
 
 /// Synthetic preview report used by `--preview-step 4` so screenshots never leak personal logs.
 pub fn demo_report() -> DiagnosticReport {
     let sample = "\
-2026-12-20T14:08:40Z INFO mi_hyperconnect::daemon: mDNS instant device discovered: Xiaomi Pad (192.168.1.25:54626) via 192.168.1.10\n\
+2026-12-20T14:08:40Z INFO hyperdrop::daemon: mDNS instant device discovered: Xiaomi Pad (192.168.1.25:54626) via 192.168.1.10\n\
 2026-12-20T14:08:41Z INFO ui: Lyra 会话建立成功：Xiaomi Pad (192.168.1.25)\n\
-2026-12-20T14:10:22Z INFO mi_core::features::mishare: [mishare] task completed: files=1 bytes=65536\n\
+2026-12-20T14:10:22Z INFO hyperdrop_core::features::mishare: [mishare] task completed: files=1 bytes=65536\n\
 2026-12-20T14:13:08Z INFO session: [session] inbound Close full=12345 service=pcmanager:miLyraShareTransfer phase=2 reason=Some(36018)\n\
 2026-12-20T14:14:50Z INFO ui: 已同步来自对端的文本剪贴板。\n";
     analyze_log_text(
         sample,
-        r"C:\Users\Demo\AppData\Local\aurum807\mi-hyperconnect-lite\data\logs\daemon.log".into(),
+        r"C:\Users\Demo\AppData\Local\zeroye\hyperdrop\data\logs\daemon.log".into(),
         18 * 1024,
         vec![
             "可用局域网网卡：以太网 (192.168.1.10)".into(),

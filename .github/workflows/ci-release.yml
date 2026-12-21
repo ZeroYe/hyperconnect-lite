@@ -1,4 +1,4 @@
-name: Build & Test (Windows + Linux)
+name: Build & Test (macOS + Windows)
 
 on:
   push:
@@ -13,28 +13,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: mi-hyperconnect-linux-x86_64
-            bin: mi-hyperconnect
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: hyperdrop-macos-arm64
+            bin: hyperdrop
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: hyperdrop-macos-x64
+            bin: hyperdrop
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: mi-hyperconnect-win64
-            bin: mi-hyperconnect.exe
+            artifact: hyperdrop-win64
+            bin: hyperdrop.exe
 
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxdo-dev libssl-dev libwayland-dev libdbus-1-dev
-
-      - name: Install Protobuf compiler (Windows)
-        if: runner.os == 'Windows'
+      - name: Install Protobuf compiler
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -48,17 +45,41 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --workspace --exclude mi-hyperconnect
+        run: cargo test --workspace --exclude hyperdrop
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Package artifact (Linux)
-        if: runner.os == 'Linux'
+      - name: Package artifact (macOS)
+        if: runner.os == 'macOS'
         run: |
-          mkdir -p dist/${{ matrix.artifact }}
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} LICENSE THIRD_PARTY_NOTICES.md dist/${{ matrix.artifact }}/
-          tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
+          APP_DIR="dist/${{ matrix.artifact }}/HyperDrop.app"
+          mkdir -p "$APP_DIR/Contents/MacOS"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$APP_DIR/Contents/MacOS/hyperdrop"
+          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>HyperDrop</string>
+            <key>CFBundleDisplayName</key>
+            <string>HyperDrop · 澎湃快传</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.zeroye.hyperdrop</string>
+            <key>CFBundleExecutable</key>
+            <string>hyperdrop</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          cp LICENSE THIRD_PARTY_NOTICES.md "dist/${{ matrix.artifact }}/"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
 
       - name: Package artifact (Windows)
         if: runner.os == 'Windows'

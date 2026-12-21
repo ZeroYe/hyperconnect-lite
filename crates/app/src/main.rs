@@ -1,5 +1,7 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+extern crate gpui_kit as gpui;
+
 mod autostart;
 mod daemon;
 mod diagnostics;
@@ -15,12 +17,16 @@ mod win32_window;
 use anyhow::Result;
 use clap::Parser;
 use daemon::{DaemonCommand, DaemonEvent};
-use mi_core::{AccountStore, AppConfig, discovery, paths};
+use hyperdrop_core::{AccountStore, AppConfig, discovery, paths};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use ui::{MiApp, Screen, SendUiMode};
+use ui::{Screen, SendUiMode};
 
 #[derive(Parser, Debug)]
-#[command(name = "mi-hyperconnect", version, about = "Mi HyperConnect Lite (Rust Edition)")]
+#[command(
+    name = "hyperdrop",
+    version,
+    about = "HyperDrop (澎湃快传) — standalone cross-platform macOS & Windows client"
+)]
 struct Cli {
     /// Run lightweight background host (daemon + tray + native popups, ~22 MB RAM).
     #[arg(long)]
@@ -30,7 +36,7 @@ struct Cli {
     #[arg(long)]
     settings: bool,
 
-    /// Open the Light-Mode Send Files window, optionally preloaded with files/folders.
+    /// Open the Send Files window, optionally preloaded with files/folders.
     #[arg(long, num_args = 0..)]
     send_ui: Option<Vec<PathBuf>>,
 
@@ -54,7 +60,7 @@ fn main() -> Result<()> {
     if cli.status || !cli.send.is_empty() {
         win32_window::attach_parent_console();
     }
-    mi_core::common::logging::init_logging("info");
+    hyperdrop_core::common::logging::init_logging("info");
     let config = AppConfig::load();
 
     if cli.status {
@@ -97,16 +103,16 @@ fn main() -> Result<()> {
             let Some(ep) = found.into_iter().next() else {
                 anyhow::bail!("未在局域网发现小米设备");
             };
-            let sess = mi_core::Session::connect(
+            let sess = hyperdrop_core::Session::connect(
                 &account,
                 &ep,
-                mi_core::ConnectOptions {
+                hyperdrop_core::ConnectOptions {
                     device_name: config.device_name,
                     ..Default::default()
                 },
             )
             .await?;
-            let mishare = mi_core::mishare::MiShare::new(sess.clone(), "MiHyperConnect");
+            let mishare = hyperdrop_core::mishare::MiShare::new(sess.clone(), "HyperDrop");
             let task = mishare.send_files(files);
             let summary = task.wait().await?;
             let _ = sess.close().await;
@@ -116,7 +122,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Keep Explorer classic context menu + SendTo shortcut synced to the current exe path.
+    // Keep Explorer classic context menu + SendTo shortcut synced to the current exe path (Windows).
     if cli.preview_step.is_none() {
         shell_menu::ensure_registered(config.show_shell_menu);
     }
@@ -130,7 +136,7 @@ fn main() -> Result<()> {
     if let Some(files) = cli.send_ui {
         let Some(_send_guard) = single_instance::acquire_send() else {
             // Coalesce multi-select Explorer invocations into the single open Send Window.
-            let _ = win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版");
+            let _ = win32_window::focus_existing_window_by_title("发送文件 · HyperDrop");
             let _ = ipc::ping_existing_send(&files);
             return Ok(());
         };
@@ -139,13 +145,13 @@ fn main() -> Result<()> {
         } else {
             SendUiMode::ContextMenu
         };
-        return open_gui(config, Screen::SendFiles, None, files, send_mode, _send_guard);
+        return ui::run_gui(config, Screen::SendFiles, None, files, send_mode, _send_guard);
     }
 
     // Normal launch / --settings: single settings window instance.
     if cli.preview_step.is_none() {
         let Some(_settings_guard) = single_instance::acquire_settings() else {
-            let _ = win32_window::focus_existing_window_by_title("小米互联轻量版");
+            let _ = win32_window::focus_existing_window_by_title("HyperDrop · 澎湃快传");
             let _ = ipc::ping_existing_show();
             return Ok(());
         };
@@ -154,7 +160,7 @@ fn main() -> Result<()> {
         } else {
             Screen::Login
         };
-        open_gui(
+        ui::run_gui(
             config,
             initial_screen,
             None,
@@ -184,74 +190,12 @@ fn main() -> Result<()> {
         } else {
             SendUiMode::InApp
         };
-        open_gui(config, initial_screen, cli.preview_step, demo_files, mode, dummy)
+        ui::run_gui(config, initial_screen, cli.preview_step, demo_files, mode, dummy)
     }
-}
-
-fn open_gui(
-    config: AppConfig,
-    initial_screen: Screen,
-    preview_step: Option<u8>,
-    initial_send_files: Vec<PathBuf>,
-    send_mode: SendUiMode,
-    _guard: impl Send + 'static,
-) -> Result<()> {
-    let title = if initial_screen == Screen::SendFiles {
-        "发送文件 · 小米互联轻量版"
-    } else {
-        "小米互联轻量版"
-    };
-    let win_h = match initial_screen {
-        Screen::SendFiles => send_mode.window_height(),
-        other => other.window_height(),
-    };
-    let saved_pos = if initial_screen == Screen::SendFiles {
-        config.send_window_pos
-    } else {
-        config.settings_window_pos
-    };
-    let valid_pos = saved_pos
-        .and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
-    let (rgba, iw, ih) = icon::build_brand_rgba(64);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([ui::WIN_W, win_h])
-        .with_resizable(false)
-        .with_decorations(false)
-        .with_drag_and_drop(true)
-        .with_icon(egui::IconData {
-            rgba,
-            width: iw,
-            height: ih,
-        })
-        .with_title(title);
-    if let Some([x, y]) = valid_pos {
-        viewport = viewport.with_position([x, y]);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        title,
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(MiApp::new(
-                cc,
-                config,
-                initial_screen,
-                preview_step,
-                initial_send_files,
-                send_mode,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
-    Ok(())
 }
 
 /// True lightweight background host (~22 MB RAM):
-/// single-instance mutex + multi-device Tokio daemon + IPC server + Win32 tray + crisp rounded popups.
+/// single-instance mutex + multi-device Tokio daemon + IPC server + native tray/menu bar + crisp popups.
 fn run_daemon_host(config: AppConfig) {
     let Some(_daemon_guard) = single_instance::acquire_daemon() else {
         tracing::info!("daemon already running; exiting duplicate instance");
@@ -262,7 +206,7 @@ fn run_daemon_host(config: AppConfig) {
     let initial_tray_mode = config.tray_open_mode;
     let popup_tx = popup_win32::spawn_popup_thread();
     let (tray_state_tx, tray_state_rx) =
-        std::sync::mpsc::channel::<(bool, mi_core::config::TrayOpenMode)>();
+        std::sync::mpsc::channel::<(bool, hyperdrop_core::config::TrayOpenMode)>();
     let (ipc_bcast_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(128);
     let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot::default()));
 

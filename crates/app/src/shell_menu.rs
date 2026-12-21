@@ -1,6 +1,6 @@
 //! Windows Explorer integration:
-//! - Second-layer classic context menu ("显示更多选项" -> "用小米互联发送")
-//! - First-layer "发送到" (`SendTo\小米互联发送.lnk`)
+//! - Second-layer classic context menu ("显示更多选项" -> "用 HyperDrop 发送")
+//! - First-layer "发送到" (`SendTo\HyperDrop 发送.lnk`)
 //! Uses pure Win32 Registry API (`advapi32`) so `*` in `HKCU\Software\Classes\*\shell`
 //! is never misinterpreted as a shell wildcard.
 
@@ -21,10 +21,13 @@ mod imp {
     const ERROR_SUCCESS: i32 = 0;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    const MENU_LABEL: &str = "用小米互联发送";
-    const STAR_SUBKEY: &str = r"Software\Classes\*\shell\MiHyperConnectLiteSend";
-    const DIR_SUBKEY: &str = r"Software\Classes\Directory\shell\MiHyperConnectLiteSend";
-    const SENDTO_NAME: &str = "小米互联发送.lnk";
+    const MENU_LABEL: &str = "用 HyperDrop 发送";
+    const STAR_SUBKEY: &str = r"Software\Classes\*\shell\HyperDropSend";
+    const DIR_SUBKEY: &str = r"Software\Classes\Directory\shell\HyperDropSend";
+    const SENDTO_NAME: &str = "HyperDrop 发送.lnk";
+    const LEGACY_STAR_SUBKEY: &str = r"Software\Classes\*\shell\MiHyperConnectLiteSend";
+    const LEGACY_DIR_SUBKEY: &str = r"Software\Classes\Directory\shell\MiHyperConnectLiteSend";
+    const LEGACY_SENDTO_NAME: &str = "小米互联发送.lnk";
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -204,7 +207,33 @@ mod imp {
         Ok(())
     }
 
+    fn legacy_sendto_lnk_path() -> Option<PathBuf> {
+        let appdata = std::env::var_os("APPDATA")?;
+        Some(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("SendTo")
+                .join(LEGACY_SENDTO_NAME),
+        )
+    }
+
+    fn remove_legacy_entries() {
+        for base in [LEGACY_STAR_SUBKEY, LEGACY_DIR_SUBKEY] {
+            let w = to_wide(base);
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
+            }
+        }
+        if let Some(lnk) = legacy_sendto_lnk_path()
+            && lnk.exists()
+        {
+            let _ = std::fs::remove_file(lnk);
+        }
+    }
+
     pub fn set_enabled(enabled: bool) -> Result<()> {
+        remove_legacy_entries();
         if enabled {
             let exe = std::env::current_exe()?;
             let exe_str = exe.display().to_string();

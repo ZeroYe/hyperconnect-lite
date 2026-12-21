@@ -36,7 +36,7 @@ struct AuthHello {
 }
 
 pub fn ipc_file() -> PathBuf {
-    mi_core::paths::data_dir().join("daemon.ipc")
+    hyperdrop_core::paths::data_dir().join("daemon.ipc")
 }
 
 pub fn load_endpoint() -> Option<IpcEndpoint> {
@@ -46,7 +46,7 @@ pub fn load_endpoint() -> Option<IpcEndpoint> {
 
 pub fn save_endpoint(ep: &IpcEndpoint) -> Result<()> {
     let json = serde_json::to_vec(ep)?;
-    mi_core::common::write_private_file_sync(&ipc_file(), &json)
+    hyperdrop_core::common::write_private_file_sync(&ipc_file(), &json)
 }
 
 pub fn remove_endpoint() {
@@ -57,8 +57,8 @@ pub fn remove_endpoint() {
 /// immediate account/devices/log context without waiting for the next event.
 #[derive(Default)]
 pub struct DaemonSnapshot {
-    pub account: Option<mi_core::AccountRecord>,
-    pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
+    pub account: Option<hyperdrop_core::AccountRecord>,
+    pub devices: Vec<hyperdrop_core::discovery::DeviceEndpoint>,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
@@ -287,7 +287,10 @@ pub fn ping_existing_send(files: &[PathBuf]) -> bool {
 }
 
 /// Connect the GUI client to a running daemon, returning a drop-in `DaemonHandle`.
-pub fn connect_client(repaint: egui::Context, is_send_client: bool) -> Result<DaemonHandle> {
+pub fn connect_client(
+    wake: crate::daemon::WakeCallback,
+    is_send_client: bool,
+) -> Result<DaemonHandle> {
     let ep = load_endpoint().context("missing daemon.ipc endpoint")?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))
@@ -330,7 +333,7 @@ pub fn connect_client(repaint: egui::Context, is_send_client: bool) -> Result<Da
                     if evt_tx.send(ev).is_err() {
                         break;
                     }
-                    repaint.request_repaint();
+                    wake();
                 }
             }
         })?;
@@ -360,7 +363,7 @@ pub fn spawn_daemon_detached() -> Result<()> {
 }
 
 pub fn spawn_settings_window() {
-    if crate::win32_window::focus_existing_window_by_title("小米互联轻量版") {
+    if crate::win32_window::focus_existing_window_by_title("HyperDrop · 澎湃快传") {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -380,7 +383,7 @@ pub fn spawn_settings_window() {
 }
 
 pub fn spawn_send_window(files: &[PathBuf]) {
-    if crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版") {
+    if crate::win32_window::focus_existing_window_by_title("发送文件 · HyperDrop") {
         if !files.is_empty() {
             let _ = ping_existing_send(files);
         }
@@ -413,16 +416,16 @@ impl Drop for SendClientGuard {
 }
 
 pub fn ensure_daemon_and_connect(
-    repaint: egui::Context,
+    wake: crate::daemon::WakeCallback,
     is_send_client: bool,
 ) -> Result<DaemonHandle> {
-    if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
+    if let Ok(h) = connect_client(wake.clone(), is_send_client) {
         return Ok(h);
     }
     spawn_daemon_detached()?;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(80));
-        if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
+        if let Ok(h) = connect_client(wake.clone(), is_send_client) {
             return Ok(h);
         }
     }

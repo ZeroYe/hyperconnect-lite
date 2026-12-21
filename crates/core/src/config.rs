@@ -1,4 +1,4 @@
-//! Persisted Light-Mode application preferences shared across Windows and Linux.
+//! Persisted application preferences shared across macOS and Windows.
 use crate::{Result, common::write_private_file_sync, paths};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -11,6 +11,15 @@ pub enum TrayOpenMode {
     RightClick,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -18,6 +27,7 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub show_tray_icon: bool,
     pub tray_open_mode: TrayOpenMode,
+    pub theme_mode: ThemePreference,
     pub clipboard_sync_enabled: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
@@ -35,10 +45,12 @@ impl Default for AppConfig {
         let host = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| {
-                if cfg!(windows) {
+                if cfg!(target_os = "windows") {
                     "Windows PC".into()
+                } else if cfg!(target_os = "macos") {
+                    "Mac".into()
                 } else {
-                    "Linux PC".into()
+                    "Desktop PC".into()
                 }
             });
         Self {
@@ -46,6 +58,7 @@ impl Default for AppConfig {
             auto_start: true,
             show_tray_icon: true,
             tray_open_mode: TrayOpenMode::DoubleClick,
+            theme_mode: ThemePreference::Light,
             clipboard_sync_enabled: true,
             auto_accept_incoming: false,
             show_transfer_popup: true,
@@ -98,6 +111,7 @@ mod tests {
         assert!(!cfg.auto_start);
         assert!(cfg.show_tray_icon);
         assert_eq!(cfg.tray_open_mode, TrayOpenMode::DoubleClick);
+        assert_eq!(cfg.theme_mode, ThemePreference::Light);
         assert_eq!(cfg.settings_window_pos, None);
         assert_eq!(cfg.send_window_pos, None);
         assert_eq!(cfg.device_name, "TestPC");
@@ -107,12 +121,15 @@ mod tests {
     fn tray_open_mode_roundtrips_snake_case() {
         let mut cfg = AppConfig::default();
         cfg.tray_open_mode = TrayOpenMode::RightClick;
+        cfg.theme_mode = ThemePreference::Dark;
         cfg.settings_window_pos = Some([120.5, 80.0]);
         cfg.send_window_pos = Some([300.0, 210.25]);
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"right_click\""));
+        assert!(json.contains("\"dark\""));
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.tray_open_mode, TrayOpenMode::RightClick);
+        assert_eq!(decoded.theme_mode, ThemePreference::Dark);
         assert_eq!(decoded.settings_window_pos, Some([120.5, 80.0]));
         assert_eq!(decoded.send_window_pos, Some([300.0, 210.25]));
     }

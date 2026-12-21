@@ -39,7 +39,7 @@ pub async fn fetch_user_profile(user_id: &str, icons_dir: &Path) -> Result<Xiaom
     let uid = user_id.trim();
     ensure!(!uid.is_empty(), "empty user_id");
     let client = Client::builder()
-        .user_agent("MiHyperConnectLite/2.0")
+        .user_agent(format!("HyperDrop/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(12))
         .build()?;
     let resp = client
@@ -134,7 +134,7 @@ impl QrLogin {
         let client = Client::builder()
             .cookie_provider(cookies.clone())
             .user_agent(format!(
-                "MiHyperConnectLite/{} ({})",
+                "HyperDrop/{} ({})",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS
             ))

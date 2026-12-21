@@ -2,7 +2,7 @@
 //! multi-device simultaneous Lyra sessions (phone + tablet online together!),
 //! MiShare bidirectional transfer (with directory expansion), and centralized
 //! cross-device clipboard sync with zero idle churn.
-use mi_core::{
+use hyperdrop_core::{
     Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, QrLogin,
     ServiceRegion, Session,
     clipboard::{Clipboard, ClipboardContent, ClipboardFile},
@@ -137,10 +137,12 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub fn spawn_daemon_with_sink<F>(
     initial_config: AppConfig,
     on_event: F,
-    repaint: Option<(egui::Context, Arc<AtomicBool>)>,
+    repaint: Option<(WakeCallback, Arc<AtomicBool>)>,
 ) -> DaemonHandle
 where
     F: Fn(&DaemonEvent) + Send + Sync + Clone + 'static,
@@ -149,7 +151,7 @@ where
     let (evt_tx, evt_rx) = mpsc::channel::<DaemonEvent>();
 
     std::thread::Builder::new()
-        .name("mi-hyperconnect-runtime".into())
+        .name("hyperdrop-runtime".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -166,10 +168,10 @@ where
                 }
                 on_event(&ev);
                 let _ = evt_tx.send(ev);
-                if let Some((ctx, visible)) = &repaint
+                if let Some((wake, visible)) = &repaint
                     && visible.load(Ordering::Acquire)
                 {
-                    ctx.request_repaint();
+                    wake();
                 }
             };
 
@@ -309,13 +311,13 @@ where
                     let dev_name = lock_unpoisoned(cfg_arc).device_name.clone();
                     let tx_c = done_tx.clone();
                     tokio::spawn(async move {
-                        let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
+                        let wlan = tokio::task::spawn_blocking(hyperdrop_core::transport::p2p_win::detect_windows_wlan)
                             .await
                             .ok()
                             .flatten();
                         let mut ep = ep;
                         if let Some(ref w) = wlan
-                            && let Some(wired_ip) = mi_core::discovery::prefer_other_interface_in_subnet(
+                            && let Some(wired_ip) = hyperdrop_core::discovery::prefer_other_interface_in_subnet(
                                 ep.ip,
                                 ep.local_ip,
                                 &w.interface_name,
@@ -329,7 +331,7 @@ where
                         }
                         let opts = ConnectOptions {
                             device_name: dev_name,
-                            wifi_capabilities: wlan.as_ref().map(|_| mi_core::WifiCapabilities::gc_capable()),
+                            wifi_capabilities: wlan.as_ref().map(|_| hyperdrop_core::WifiCapabilities::gc_capable()),
                             p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
                             ..Default::default()
                         };
@@ -338,7 +340,7 @@ where
                             .map_err(|e| format!("{e:#}"));
                         if let Ok(ref sess) = res {
                             if let Some(w) = wlan {
-                                mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
+                                hyperdrop_core::transport::p2p_win::spawn_inbound_p2p_handler(
                                     sess.clone(),
                                     w.interface_name,
                                     w.mac_address,
@@ -509,9 +511,9 @@ where
                                     }
                                 }
                                 MdnsEvent::NetworkChanged(new_ips) => {
-                                    let p2p_busy = mi_core::transport::p2p_win::is_p2p_busy();
+                                    let p2p_busy = hyperdrop_core::transport::p2p_win::is_p2p_busy();
                                     let has_direct = sessions.values().any(|p| {
-                                        p.session.link_kind() == Some(mi_core::session::LinkKind::Direct)
+                                        p.session.link_kind() == Some(hyperdrop_core::session::LinkKind::Direct)
                                     });
                                     if p2p_busy || has_direct {
                                         emit(DaemonEvent::Log(format!(
@@ -530,7 +532,7 @@ where
                                         .filter(|(_, p)| {
                                             !new_ips.contains(&p.endpoint.local_ip)
                                                 && !p2p_busy
-                                                && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
+                                                && p.session.link_kind() != Some(hyperdrop_core::session::LinkKind::Direct)
                                         })
                                         .map(|(&k, _)| k)
                                         .collect();

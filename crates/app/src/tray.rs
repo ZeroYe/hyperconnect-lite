@@ -1,4 +1,4 @@
-//! Cross-platform system tray icon matching Mi HyperConnect Lite's `logo.svg`.
+//! Cross-platform system tray / menu bar icon for HyperDrop (澎湃快传).
 //! On Windows, attaches NO right-click popup menu in either mode so:
 //!   - DoubleClick mode: left double-click opens Settings; right-click does nothing.
 //!   - RightClick mode : single right-click (button up) directly opens Settings.
@@ -6,7 +6,7 @@
 //! `tray-icon`'s `OnceCell` handler never goes stale when toggling modes or visibility.
 use crate::icon;
 use anyhow::Result;
-use mi_core::config::TrayOpenMode;
+use hyperdrop_core::config::TrayOpenMode;
 use std::sync::{
     Arc, Mutex, Once,
     atomic::{AtomicU8, Ordering},
@@ -59,8 +59,8 @@ fn should_open_hub(mode: TrayOpenMode, event: &TrayIconEvent) -> bool {
 
 fn tooltip_for_mode(mode: TrayOpenMode) -> &'static str {
     match mode {
-        TrayOpenMode::DoubleClick => "小米互联轻量版（左键双击打开设置）",
-        TrayOpenMode::RightClick => "小米互联轻量版（右键单击打开设置）",
+        TrayOpenMode::DoubleClick => "HyperDrop · 澎湃快传（左键双击打开设置）",
+        TrayOpenMode::RightClick => "HyperDrop · 澎湃快传（右键单击打开设置）",
     }
 }
 
@@ -100,7 +100,7 @@ fn ensure_global_handler() {
 }
 
 #[cfg(not(target_os = "windows"))]
-struct LinuxMenuIds {
+struct PlatformMenuIds {
     send: MenuId,
     open: MenuId,
     quit: MenuId,
@@ -110,7 +110,7 @@ pub struct AppTray {
     tray: TrayIcon,
     rx: mpsc::Receiver<TrayAction>,
     #[cfg(not(target_os = "windows"))]
-    menu_ids: LinuxMenuIds,
+    menu_ids: PlatformMenuIds,
 }
 
 impl AppTray {
@@ -127,16 +127,17 @@ impl AppTray {
         let builder = TrayIconBuilder::new()
             .with_tooltip(tooltip_for_mode(open_mode))
             .with_icon(tray_icon)
-            .with_menu_on_left_click(false);
+            .with_menu_on_left_click(cfg!(target_os = "macos"));
 
         // Windows: intentionally attach NO popup menu in either mode (Settings Hub has Send + Quit).
+        // macOS: attach native Menu Bar menu on left/right click.
         #[cfg(not(target_os = "windows"))]
         let (builder, menu_ids) = {
             let menu = Menu::new();
             let send_item = MenuItem::new("发送文件...", true, None);
             let open_item = MenuItem::new("功能与设置...", true, None);
-            let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
-            let ids = LinuxMenuIds {
+            let quit_item = MenuItem::new("退出 HyperDrop", true, None);
+            let ids = PlatformMenuIds {
                 send: send_item.id().clone(),
                 open: open_item.id().clone(),
                 quit: quit_item.id().clone(),
@@ -318,13 +319,144 @@ mod win_loop {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn wake_daemon_tray_loop() {}
+#[cfg(target_os = "macos")]
+mod mac_loop {
+    use super::*;
+    use core::ffi::{c_char, c_void};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopStop(rl: *mut c_void);
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    fn init_accessory_nsapp() {
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let msg_send_ptr = objc_msgSend as *const ();
+            let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+            let msg_shared: unsafe extern "C" fn(*const c_void, *const c_void) -> *mut c_void =
+                std::mem::transmute(msg_send_ptr);
+            let app = msg_shared(cls, sel_shared);
+            if app.is_null() {
+                return;
+            }
+            // NSApplicationActivationPolicyAccessory = 1 (menu bar only, no Dock icon).
+            let sel_policy = sel_registerName(c"setActivationPolicy:".as_ptr());
+            let msg_policy: unsafe extern "C" fn(*mut c_void, *const c_void, isize) -> bool =
+                std::mem::transmute(msg_send_ptr);
+            let _ = msg_policy(app, sel_policy, 1);
+
+            let sel_finish = sel_registerName(c"finishLaunching".as_ptr());
+            let msg_finish: unsafe extern "C" fn(*mut c_void, *const c_void) =
+                std::mem::transmute(msg_send_ptr);
+            msg_finish(app, sel_finish);
+        }
+    }
+
+    static MAIN_RUNLOOP: std::sync::atomic::AtomicPtr<c_void> =
+        std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+    pub fn wake_daemon_tray_loop() {
+        let rl = MAIN_RUNLOOP.load(Ordering::Acquire);
+        if !rl.is_null() {
+            unsafe { CFRunLoopStop(rl) };
+        }
+    }
+
+    pub fn run_daemon_tray_loop(
+        initial_show: bool,
+        initial_mode: TrayOpenMode,
+        state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
+        on_show_send: impl Fn() + Send + 'static,
+        on_show_hub: impl Fn() + Send + 'static,
+        on_quit: impl Fn() + Send + 'static,
+    ) {
+        init_accessory_nsapp();
+        unsafe {
+            MAIN_RUNLOOP.store(CFRunLoopGetCurrent(), Ordering::Release);
+        }
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake_daemon_tray_loop);
+        let mut cur_show = initial_show;
+        let mut cur_mode = initial_mode;
+        let mut tray: Option<AppTray> = match AppTray::new(wake.clone(), cur_mode) {
+            Ok(t) => {
+                if !cur_show {
+                    t.set_visible(false);
+                }
+                Some(t)
+            }
+            Err(e) => {
+                tracing::warn!("[tray] failed to create macOS status item: {e:#}");
+                None
+            }
+        };
+
+        loop {
+            while let Ok((show, mode)) = state_rx.try_recv() {
+                if mode != cur_mode {
+                    cur_mode = mode;
+                    if let Some(t) = &tray {
+                        t.set_mode(cur_mode);
+                    }
+                }
+                if show != cur_show {
+                    cur_show = show;
+                    if let Some(t) = &tray {
+                        t.set_visible(cur_show);
+                    } else if cur_show {
+                        tray = AppTray::new(wake.clone(), cur_mode).ok();
+                    }
+                }
+            }
+            if let Some(t) = &tray {
+                while let Some(action) = t.poll_action() {
+                    match action {
+                        TrayAction::ShowSend => on_show_send(),
+                        TrayAction::ShowHub => on_show_hub(),
+                        TrayAction::Quit => {
+                            on_quit();
+                            return;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 1);
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 pub use win_loop::{run_daemon_tray_loop, wake_daemon_tray_loop};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub use mac_loop::{run_daemon_tray_loop, wake_daemon_tray_loop};
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn wake_daemon_tray_loop() {}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn run_daemon_tray_loop(
     initial_show: bool,
     initial_mode: TrayOpenMode,
