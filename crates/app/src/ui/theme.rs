@@ -247,20 +247,26 @@ pub fn apply_theme(
 
     let pal = Palette::build(is_dark, accent, card_radius);
     let font = preferred_ui_font();
-    let theme = Theme::global_mut(cx);
-    theme.font_family = font.into();
-    theme.radius = px((pal.radius - 2.0).max(6.0));
-    theme.radius_lg = px(pal.radius);
-    theme.colors.primary = pal.accent;
-    theme.colors.primary_hover = pal.accent_hover;
-    theme.colors.primary_active = pal.accent_hover;
-    theme.colors.primary_foreground = pal.accent_fg;
-    theme.colors.background = pal.canvas_bg;
-    theme.colors.border = pal.border;
-    theme.colors.muted = pal.card_subtle;
-    theme.colors.muted_foreground = pal.text_muted;
-    theme.colors.secondary = pal.card_subtle;
-    theme.colors.secondary_hover = pal.card_hover;
+    Theme::update(cx, |theme| {
+        theme.font_family = font.into();
+        theme.radius = px((pal.radius - 2.0).max(6.0));
+        theme.radius_lg = px(pal.radius);
+        theme.colors.primary = pal.accent;
+        theme.colors.primary_hover = pal.accent_hover;
+        theme.colors.primary_active = pal.accent_hover;
+        theme.colors.primary_foreground = pal.accent_fg;
+        theme.colors.button_primary = pal.accent;
+        theme.colors.button_primary_hover = pal.accent_hover;
+        theme.colors.button_primary_active = pal.accent_hover;
+        theme.colors.button_primary_foreground = pal.accent_fg;
+        theme.colors.ring = pal.accent;
+        theme.colors.background = pal.canvas_bg;
+        theme.colors.border = pal.border;
+        theme.colors.muted = pal.card_subtle;
+        theme.colors.muted_foreground = pal.text_muted;
+        theme.colors.secondary = pal.card_subtle;
+        theme.colors.secondary_hover = pal.card_hover;
+    });
 }
 
 /// Prefer MiSans if installed, falling back gracefully to native Windows / macOS CJK UI fonts.

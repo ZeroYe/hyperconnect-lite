@@ -259,6 +259,25 @@ pub fn bind_tcp_to_local(local_ip: Ipv4Addr) -> io::Result<TcpSocket> {
     Ok(socket)
 }
 
+/// Bind a wildcard IPv4 TCP listener with `SO_RCVBUF` configured BEFORE `listen()`
+/// so Windows TCP window scaling is negotiated cleanly during the SYN-ACK handshake
+/// without breaking Receive Window Auto-Tuning post-accept.
+pub fn bind_tcp_listener_any(recv_buf_bytes: u32) -> io::Result<tokio::net::TcpListener> {
+    let socket = TcpSocket::new_v4()?;
+    if recv_buf_bytes > 0 {
+        let _ = socket.set_recv_buffer_size(recv_buf_bytes);
+    }
+    socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+    socket.listen(64)
+}
+
+/// Pin an accepted direct-peer TCP stream's outbound ACKs to the physical NIC owning `local_ip`.
+pub fn pin_tcp_stream_to_local(stream: &tokio::net::TcpStream, local_ip: Ipv4Addr) {
+    if !local_ip.is_unspecified() && !local_ip.is_loopback() {
+        imp::apply_unicast_if(stream, local_ip);
+    }
+}
+
 /// Check if an IPv4 address belongs to RFC 2544 fake-IP pool (`198.18.0.0/15`), used by
 /// local transparent proxies such as Clash/Mihomo/sing-box.
 pub fn is_fake_ip_proxy(ip: Ipv4Addr) -> bool {

@@ -33,8 +33,12 @@ pub fn initial_link() -> String {
 }
 
 pub fn handshake(port: u16, lanes: u8, key: &[u8; 16]) -> Vec<u8> {
+    handshake_with_serial(0, port, lanes, key)
+}
+
+pub fn handshake_with_serial(serial: i32, port: u16, lanes: u8, key: &[u8; 16]) -> Vec<u8> {
     let mut fields = Vec::new();
-    put_int(&mut fields, 0, 0);
+    put_int(&mut fields, 0, serial);
     put_int(&mut fields, 1, 1);
     // Single-link mode: avoids spawning a secondary multi-link channel.
     put_int(&mut fields, 2, 0);
@@ -375,5 +379,21 @@ mod tests {
         let nonce: [u8; 12] = pkt[10..22].try_into().unwrap();
         let tag: [u8; 16] = pkt[22..38].try_into().unwrap();
         assert!(decode_tcp_in_place(&cipher, &nonce, &tag, pkt[38..].to_vec()).is_err());
+    }
+
+    #[test]
+    fn handshake_with_serial_encodes_serial_and_roundtrips() {
+        let key = [42u8; 16];
+        let pkt0 = handshake_with_serial(0, 55326, 8, &key);
+        let pkt1 = handshake_with_serial(1, 55326, 8, &key);
+        assert_ne!(pkt0, pkt1);
+        match Event::decode(&pkt1).unwrap() {
+            Event::Handshake { port, lanes, key: decoded_key } => {
+                assert_eq!(port, 55326);
+                assert_eq!(lanes, 8);
+                assert_eq!(decoded_key, key);
+            }
+            _ => panic!("expected Handshake event"),
+        }
     }
 }

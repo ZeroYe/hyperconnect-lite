@@ -130,8 +130,19 @@ impl MiShare {
     /// without overwriting existing files (e.g. `photo (1).jpg`). When `flat`
     /// is `false`, each transfer is placed in its own timestamped subdirectory.
     pub fn receive_files_with_mode(&self, destination: PathBuf, flat: bool) -> TransferTask {
+        self.receive_files_with_dir_resolver(move || destination.clone(), flat)
+    }
+
+    /// Listen for and accept one file task, resolving the destination directory dynamically
+    /// when the incoming transfer channel is claimed so settings changes take effect immediately.
+    pub fn receive_files_with_dir_resolver<F>(&self, resolve_dir: F, flat: bool) -> TransferTask
+    where
+        F: Fn() -> PathBuf + Send + Sync + 'static,
+    {
         let this = self.clone();
-        Self::spawn(move |context| async move { this.receive(destination, flat, &context).await })
+        Self::spawn(move |context| async move {
+            this.receive(resolve_dir, flat, &context).await
+        })
     }
 
     fn spawn<F, Fut>(operation: F) -> TransferTask

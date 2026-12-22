@@ -137,6 +137,7 @@ impl PhysicalActor {
             associated: false,
             pending_ready: None,
             fragments: BTreeMap::new(),
+            ack_pending: false,
             started: Instant::now(),
         };
         tokio::spawn(async move {
@@ -176,6 +177,7 @@ struct MediaActor {
     associated: bool,
     pending_ready: Option<ServerReadyGate>,
     fragments: BTreeMap<u16, Vec<u8>>,
+    ack_pending: bool,
     started: Instant,
 }
 impl MediaActor {
@@ -184,7 +186,11 @@ impl MediaActor {
     }
     async fn flush(&mut self) -> Result<()> {
         self.kcp.update(self.started.elapsed().as_millis() as u32);
-        for packet in self.kcp.output() {
+        let packets = self.kcp.output();
+        if !packets.is_empty() {
+            self.ack_pending = false;
+        }
+        for packet in packets {
             if let Some(peer) = self.peer {
                 self.socket.send_to(&packet, peer).await?;
             }
@@ -194,6 +200,7 @@ impl MediaActor {
     async fn flush_now(&mut self) -> Result<()> {
         self.kcp.update(self.started.elapsed().as_millis() as u32);
         self.kcp.flush();
+        self.ack_pending = false;
         for packet in self.kcp.output() {
             if let Some(peer) = self.peer {
                 self.socket.send_to(&packet, peer).await?;
@@ -227,7 +234,11 @@ impl MediaActor {
                 let target = gate.settle_until.unwrap_or(gate.ack_deadline);
                 target.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(10), Duration::from_millis(100))
             } else if self.kcp.wait_snd() == 0 {
-                Duration::from_secs(1)
+                if self.ack_pending {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_secs(1)
+                }
             } else {
                 let next = self.kcp.check(now_ms);
                 let delta = next.wrapping_sub(now_ms);
@@ -238,12 +249,20 @@ impl MediaActor {
                 }
             };
             let tick = tokio::time::sleep(kcp_delay);
+            let mut flush_immediately = false;
+            let mut ticked = false;
             tokio::select! {
-                _=tick=>{},
-                _=heartbeat.tick()=>{if self.associated&&self.channel.service()=="com.xiaomi.mirror:cast"{self.kcp.send(&self.encrypt(&media::application_data(&[0,0,0,0,0]))?)?;}},
-                packet=self.socket.recv_from(&mut buffer)=>{let(n,source)=packet?;if source.ip()!=std::net::IpAddr::V4(self.peer_ip)||self.peer.is_some_and(|p|p!=source){continue;}self.peer=Some(source);self.kcp.input(&buffer[..n])?;},
+                _=tick=>{ ticked = true; },
+                _=heartbeat.tick()=>{if self.associated&&self.channel.service()=="com.xiaomi.mirror:cast"{self.kcp.send(&self.encrypt(&media::application_data(&[0,0,0,0,0]))?)?; flush_immediately = true;}},
+                packet=self.socket.recv_from(&mut buffer)=>{let(n,source)=packet?;if source.ip()!=std::net::IpAddr::V4(self.peer_ip)||self.peer.is_some_and(|p|p!=source){continue;}self.peer=Some(source);self.kcp.input(&buffer[..n])?; self.ack_pending = true;},
                 command=self.commands.recv()=>{match command{
-                    Some(MediaCommand::Send(data,reply))=>{let result=self.encrypt(&data).and_then(|packet|self.kcp.send(&packet));let _=reply.send(result);},
+                    Some(MediaCommand::Send(data,reply))=>{
+                        let result=self.encrypt(&data).and_then(|packet|self.kcp.send(&packet));
+                        if result.is_ok() {
+                            flush_immediately = true;
+                        }
+                        let _=reply.send(result);
+                    },
                     Some(MediaCommand::Stop)|None=>{self.flush_now().await?;self.channel.notify_closed("service closed".into());return Ok(());}
                 }}
             }
@@ -306,7 +325,11 @@ impl MediaActor {
                     let _ = self.channel.inner.events.send(ChannelEvent::Data(clear));
                 }
             }
-            self.flush().await?;
+            if flush_immediately || (ticked && self.ack_pending) {
+                self.flush_now().await?;
+            } else {
+                self.flush().await?;
+            }
             if let Some(gate) = &mut self.pending_ready {
                 let now = Instant::now();
                 if gate.settle_until.is_none()

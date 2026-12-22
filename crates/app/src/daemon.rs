@@ -1068,9 +1068,15 @@ where
             if sess_r.is_closed() {
                 break;
             }
-            let dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
-            let _ = std::fs::create_dir_all(&dest);
-            let task = mishare.receive_files_with_mode(dest.clone(), true);
+            let cfg_dir = cfg_r.clone();
+            let task = mishare.receive_files_with_dir_resolver(
+                move || {
+                    let dir = lock_unpoisoned(&cfg_dir).receive_dir.clone();
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir
+                },
+                true,
+            );
             let mut events = task.subscribe();
             let mut session_ended = false;
             while let Ok(ev) = events.recv().await {
@@ -1087,6 +1093,7 @@ where
                         session_ended = true;
                         break;
                     }
+                    let cur_dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
                     tracing::error!("MiShare receive failed ({peer_r}): {err}");
                     emit_r(DaemonEvent::Log(format!("接收失败 ({peer_r})：{err}")));
                     emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
@@ -1101,7 +1108,7 @@ where
                         TransferRecord::new(
                             peer_r.clone(),
                             "接收失败",
-                            dest.clone(),
+                            cur_dest,
                             1,
                             0,
                             false,
@@ -1119,6 +1126,7 @@ where
                     Some(key),
                 ))));
                 if let TransferEvent::Complete(ref summary) = ev {
+                    let cur_dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
                     let rec_name = summary
                         .files
                         .first()
@@ -1128,7 +1136,12 @@ where
                         .files
                         .first()
                         .map(|f| f.path.clone())
-                        .unwrap_or_else(|| dest.clone());
+                        .unwrap_or_else(|| cur_dest.clone());
+                    let open_dir = summary
+                        .files
+                        .first()
+                        .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
+                        .unwrap_or(cur_dest);
                     record_history(
                         &hist_r,
                         &emit_r,
@@ -1144,7 +1157,7 @@ where
                         ),
                     );
                     if lock_unpoisoned(&cfg_r).auto_open_folder_on_receive {
-                        let _ = open::that(&dest);
+                        let _ = open::that(&open_dir);
                     }
                     break;
                 }

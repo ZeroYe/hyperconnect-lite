@@ -4,6 +4,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,8 +15,8 @@ use anyhow::{Context, bail, ensure};
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
-    net::{TcpListener, TcpStream},
-    sync::{broadcast, mpsc},
+    net::TcpStream,
+    sync::mpsc,
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -29,7 +33,7 @@ use crate::{
         express::{self, FileChunk},
         mishare::{self, FileSendRequestBody, TAG_COMPLETE, TAG_REQUEST},
     },
-    session::{Channel, ChannelEvent},
+    session::Channel,
 };
 use prost::Message as _;
 
@@ -37,24 +41,29 @@ const LANES: u8 = 8;
 const MAX_TCP_BODY: usize = 16 * 1024 * 1024;
 
 impl MiShare {
-    pub(super) async fn receive(
+    pub(super) async fn receive<F>(
         &self,
-        destination: PathBuf,
+        resolve_destination: F,
         flat: bool,
         context: &TaskContext,
-    ) -> Result<TransferSummary> {
+    ) -> Result<TransferSummary>
+    where
+        F: Fn() -> PathBuf + Send + Sync,
+    {
         context.emit(TransferEvent::WaitingForIncoming);
         let channel = tokio::select! {
             value = self.session.accept_channel(PC_TRANSFER_SERVICE) => value?,
             value = self.session.accept_channel(TRANSFER_SERVICE) => value?,
             _ = context.cancelled() => anyhow::bail!("file receive cancelled"),
         };
+        let destination = resolve_destination();
         tracing::info!(
-            "[mishare receive] session={} claimed incoming SDK channel: service={} link={} channel={}",
+            "[mishare receive] session={} claimed incoming SDK channel: service={} link={} channel={} dest={}",
             self.session.log_id(),
             channel.service(),
             channel.link_kind(),
-            channel.id()
+            channel.id(),
+            destination.display(),
         );
         let result = if matches!(channel.link_kind(), LinkKind::Lan | LinkKind::Direct) {
             self.receive_express(channel.clone(), destination, flat, context)
@@ -97,20 +106,24 @@ impl MiShare {
             }
         }
         let mut lanes = ReceiveLanes::start(
+            &mut control,
             &channel,
             channel.local_ip(),
-            &allowed_peers,
-            &local_proxies,
-            context,
+            allowed_peers,
+            local_proxies,
         )
         .await?;
-        let offer = control.wait_message(TAG_REQUEST, context).await?;
+        let offer = control
+            .wait_message(TAG_REQUEST, context)
+            .await
+            .context("waiting for phone MiExpress file offer")?;
         let request = FileSendRequestBody::decode(offer.body())?;
         let request_id = request.request_id();
         let files: Vec<FileInfo> = request.files.into_iter().map(FileInfo::from).collect();
         tracing::info!(
-            "[mishare receive] incoming offer received: request_id={request_id} files={}",
-            files.len()
+            "[mishare receive] incoming offer received: request_id={request_id} files={} connected_lanes={}",
+            files.len(),
+            lanes.connected_count(),
         );
         let result = receive_express_task(
             &mut control,
@@ -219,14 +232,21 @@ async fn receive_express_task(
     context.emit(TransferEvent::Offer(offer_files.to_vec()));
     control
         .send_bytes(&mishare::request_response(request_id))
-        .await?;
+        .await
+        .context("sending MiExpress file offer acceptance")?;
+    tracing::info!(
+        "[mishare receive] offer accepted: request_id={request_id} dest={} connected_lanes={}",
+        directory.display(),
+        lanes.connected_count(),
+    );
     let mut transferred = 0;
     let mut files = Vec::with_capacity(count);
     let stream_start = Instant::now();
     while !remaining.is_empty() {
         let Reply::StreamSend { id, length, tag } = control
             .next(context, Instant::now() + REPLY_TIMEOUT)
-            .await?
+            .await
+            .context("waiting for phone MiExpress StreamSend after accepting offer")?
         else {
             bail!("phone did not send expected MiExpress file stream");
         };
@@ -236,6 +256,12 @@ async fn receive_express_task(
         ensure!(
             length == -1 || u64::try_from(length).ok() == Some(info.size),
             "file stream size does not match manifest"
+        );
+        tracing::info!(
+            "[mishare receive] stream offer received: id={id} size={} name={} connected_lanes={}",
+            info.size,
+            info.name,
+            lanes.connected_count(),
         );
         let filename = safe_name(&info.name);
         let temporary = directory.join(format!(".{}.partial", Uuid::new_v4()));
@@ -257,16 +283,55 @@ async fn receive_express_task(
             ranges: BTreeMap::new(),
         };
         let result = async {
-            control.begin_receive(id).await?;
+            control
+                .begin_receive(id)
+                .await
+                .context("sending MiExpress StreamReceiveBegin")?;
+            tracing::info!(
+                "[mishare receive] begin_receive sent: id={id} size={} connected_lanes={}",
+                info.size,
+                lanes.connected_count(),
+            );
             let mut last_progress = Instant::now();
+            let mut got_first_chunk = false;
             while !receiver.complete() {
+                let wait_limit = if lanes.connected_count() == 0 {
+                    SETUP_TIMEOUT
+                } else {
+                    REPLY_TIMEOUT
+                };
                 let chunk = tokio::select! {
                     chunk = lanes.chunks.recv() => chunk.context("MiExpress TCP receiver ended")??,
-                    event = control.next(context, Instant::now() + REPLY_TIMEOUT) => {
-                        let _ = event?;
-                        bail!("unexpected MiExpress control message received during file transfer");
+                    event = control.next(context, Instant::now() + wait_limit) => {
+                        match event {
+                            Ok(_) => bail!("unexpected MiExpress control message received during file transfer"),
+                            Err(err) => {
+                                let connected = lanes.connected_count();
+                                if connected == 0 && format!("{err:#}").contains("timed out") {
+                                    bail!(
+                                        "timed out waiting for phone to connect MiExpress TCP channel (check Windows Firewall / proxy / AP isolation; peers={:?})",
+                                        lanes.allowed_peers
+                                    );
+                                }
+                                return Err(err).with_context(|| {
+                                    format!(
+                                        "timed out waiting for MiExpress TCP file data (stream={id}, written={}/{}, eof={}, lanes={connected})",
+                                        receiver.written, receiver.size, receiver.eof
+                                    )
+                                });
+                            }
+                        }
                     }
                 };
+                if !got_first_chunk {
+                    got_first_chunk = true;
+                    tracing::info!(
+                        "[mishare receive] first TCP chunk received: id={id} offset={} len={} connected_lanes={}",
+                        chunk.offset,
+                        chunk.data.len(),
+                        lanes.connected_count(),
+                    );
+                }
                 let written = receiver.write_chunk(chunk).await?;
                 transferred += written;
                 if last_progress.elapsed() >= Duration::from_millis(80) || receiver.complete() {
@@ -283,7 +348,15 @@ async fn receive_express_task(
             receiver.file.flush().await?;
             drop(receiver);
             let path = finalize_received_file(&directory, &temporary, &filename).await?;
-            control.end_receive(id).await?;
+            control
+                .end_receive(id)
+                .await
+                .context("sending MiExpress StreamReceiveEnd")?;
+            tracing::info!(
+                "[mishare receive] file saved: id={id} bytes={} path={}",
+                info.size,
+                path.display(),
+            );
             Ok::<PathBuf, anyhow::Error>(path)
         }
         .await;
@@ -301,19 +374,24 @@ async fn receive_express_task(
         context.emit(TransferEvent::FileComplete(file.clone()));
         files.push(file);
     }
-    control.wait_message(TAG_COMPLETE, context).await?;
+    control
+        .wait_message(TAG_COMPLETE, context)
+        .await
+        .context("waiting for phone MiExpress transfer completion")?;
     control
         .send_bytes(&mishare::complete_response(request_id))
-        .await?;
+        .await
+        .context("sending MiExpress transfer completion acknowledgement")?;
     // Give the sender time to receive FileSendCompleteResponse over KCP and
     // close the channel cleanly before we send LogicalClose.
     control.wait_peer_close(Duration::from_secs(2)).await;
     let ms = stream_start.elapsed().as_millis().max(1);
     let mbps = (transferred as f64 / (1024.0 * 1024.0)) / (ms as f64 / 1000.0);
     tracing::info!(
-        "[mishare receive] finished files={} bytes={} elapsed_ms={ms} speed_mbs={mbps:.2}",
+        "[mishare receive] finished files={} bytes={} elapsed_ms={ms} speed_mbs={mbps:.2} lanes={}",
         files.len(),
-        transferred
+        transferred,
+        lanes.connected_count(),
     );
     Ok(TransferSummary {
         files,
@@ -389,37 +467,64 @@ impl FileReceiver {
 
 struct ReceiveLanes {
     chunks: mpsc::Receiver<Result<FileChunk>>,
-    _readers: JoinSet<()>,
+    connected: Arc<AtomicUsize>,
+    allowed_peers: Vec<Ipv4Addr>,
+    _acceptor: JoinSet<()>,
 }
 
 impl ReceiveLanes {
+    fn connected_count(&self) -> usize {
+        self.connected.load(Ordering::Acquire)
+    }
+
     async fn start(
+        control: &mut Control,
         channel: &Channel,
         local: Ipv4Addr,
-        allowed_peers: &[Ipv4Addr],
-        local_proxies: &[Ipv4Addr],
-        context: &TaskContext,
+        allowed_peers: Vec<Ipv4Addr>,
+        local_proxies: Vec<Ipv4Addr>,
     ) -> Result<Self> {
         ensure!(!channel.is_closed(), "MiExpress control channel closed");
-        let mut channel_events = channel.subscribe();
-        // Bind wildcard IPv4 while restricting accepted peers to this session's
-        // authenticated IPv4 routes (plus local host addresses for transparent
-        // proxies such as Mihomo/Clash auto-redirect on P2P interfaces). Every
-        // TCP chunk is still AES-128-GCM authenticated with the ephemeral key.
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+        // Bind wildcard IPv4 with SO_RCVBUF configured before listen() so Windows
+        // negotiates proper TCP window scaling cleanly while restricting accepted
+        // peers to this session's authenticated IPv4 routes (plus local transparent
+        // proxies such as Mihomo/Clash). Every TCP chunk is still AES-128-GCM
+        // authenticated with the ephemeral key.
+        let listener = crate::transport::net_bypass::bind_tcp_listener_any(1024 * 1024)?;
         let key = rand::random::<[u8; 16]>();
         let port = listener.local_addr()?.port();
-        channel.send(&express::handshake(port, LANES, &key)).await?;
+        control.send_handshake(port, LANES, &key).await?;
         tracing::info!(
             "[mishare receive] MiExpress TCP handshake sent: local={local}:{port} peers={allowed_peers:?} link={} lanes={LANES}",
             channel.link_kind()
         );
+
         let (tx, chunks) = mpsc::channel(64);
-        let mut readers = JoinSet::new();
-        let setup = async {
-            while readers.len() < LANES.into() {
-                let (stream, remote) = listener.accept().await?;
-                let direct_peer = allowed_peers
+        let connected = Arc::new(AtomicUsize::new(0));
+        let connected_bg = connected.clone();
+        let peers_bg = allowed_peers.clone();
+        let mut acceptor = JoinSet::new();
+        // Some phones open fewer data lanes than advertised or send the Offer
+        // concurrently with connecting TCP lanes. Admit 1..=LANES in the background
+        // so control messages proceed immediately without blocking on exact lane count.
+        acceptor.spawn(async move {
+            let mut readers = JoinSet::new();
+            let mut deadline = Instant::now() + Duration::from_secs(30);
+            while readers.len() < usize::from(LANES) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let accepted = match timeout(remaining, listener.accept()).await {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        tracing::warn!("[mishare receive] MiExpress TCP accept failed: {err:#}");
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                let (stream, remote) = accepted;
+                let direct_peer = peers_bg
                     .iter()
                     .any(|peer| IpAddr::V4(*peer) == remote.ip());
                 let local_proxy = local_proxies
@@ -428,7 +533,7 @@ impl ReceiveLanes {
                     || matches!(remote.ip(), IpAddr::V4(v4) if crate::transport::net_bypass::is_fake_ip_proxy(v4));
                 if !direct_peer && !local_proxy {
                     tracing::warn!(
-                        "[mishare receive] ignoring unexpected MiExpress TCP peer: remote={remote} expected={allowed_peers:?}"
+                        "[mishare receive] ignoring unexpected MiExpress TCP peer: remote={remote} expected={peers_bg:?}"
                     );
                     continue;
                 }
@@ -440,46 +545,45 @@ impl ReceiveLanes {
                         );
                     } else {
                         tracing::info!(
-                            "[mishare receive] MiExpress TCP first lane accepted via local transparent proxy: local={:?} remote={remote} peers={allowed_peers:?}",
+                            "[mishare receive] MiExpress TCP first lane accepted via local transparent proxy: local={:?} remote={remote} peers={peers_bg:?}",
                             stream.local_addr().ok()
                         );
                     }
+                    // Once the first lane connects, allow up to SETUP_TIMEOUT for remaining lanes.
+                    deadline = (Instant::now() + SETUP_TIMEOUT).min(deadline);
                 }
                 let _ = stream.set_nodelay(true);
-                crate::transport::net_bypass::tune_tcp_stream_buffers(&stream, 4 * 1024 * 1024);
-                let tx = tx.clone();
+                if direct_peer {
+                    crate::transport::net_bypass::pin_tcp_stream_to_local(&stream, local);
+                }
+                let count = connected_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                let tx_lane = tx.clone();
                 readers.spawn(async move {
-                    if let Err(error) = read_lane(stream, &key, &tx).await {
-                        let _ = tx.send(Err(error)).await;
+                    if let Err(error) = read_lane(stream, &key, &tx_lane).await {
+                        let _ = tx_lane.send(Err(error)).await;
                     }
                 });
+                if count == usize::from(LANES) {
+                    tracing::info!("[mishare receive] MiExpress TCP connected: lanes={count}");
+                }
             }
-            Ok::<_, std::io::Error>(())
-        };
-        tokio::select! {
-            _ = context.cancelled() => bail!("file transfer task cancelled"),
-            reason = wait_channel_closed(&mut channel_events) => {
-                bail!("control channel closed while waiting for phone to connect MiExpress TCP channel: {reason}");
+            let total_connected = connected_bg.load(Ordering::Acquire);
+            if total_connected > 0 && total_connected < usize::from(LANES) {
+                tracing::info!(
+                    "[mishare receive] MiExpress TCP connected with partial lanes: lanes={total_connected}/{LANES}"
+                );
             }
-            result = timeout(SETUP_TIMEOUT, setup) => result.with_context(|| format!("timed out waiting for phone to connect MiExpress TCP channel (check Windows Firewall / proxy / AP isolation; peers={allowed_peers:?})"))??,
-        }
-        tracing::info!("[mishare receive] MiExpress TCP connected: lanes={LANES}");
+            drop(tx);
+            drop(listener);
+            while readers.join_next().await.is_some() {}
+        });
+
         Ok(Self {
             chunks,
-            _readers: readers,
+            connected,
+            allowed_peers,
+            _acceptor: acceptor,
         })
-    }
-}
-
-async fn wait_channel_closed(events: &mut broadcast::Receiver<ChannelEvent>) -> String {
-    loop {
-        match events.recv().await {
-            Ok(ChannelEvent::Closed(reason)) => return reason,
-            Ok(ChannelEvent::Data(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-            Err(broadcast::error::RecvError::Closed) => {
-                return "channel event stream closed".into();
-            }
-        }
     }
 }
 

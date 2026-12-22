@@ -1169,7 +1169,9 @@ fn render_diagnostics(
                 .child(kpi("传输成功", stats.transfers_completed.to_string()))
                 .child(kpi(
                     "异常告警",
-                    (stats.transfers_failed + stats.tcp_timeout_count + stats.auth_error_count)
+                    (stats.transfers_failed.max(stats.tcp_timeout_count)
+                        + stats.auth_error_count
+                        + stats.code_36018_count)
                         .to_string(),
                 )),
         );
@@ -1183,7 +1185,7 @@ fn render_diagnostics(
                     Severity::Warn => pal.amber,
                     Severity::Ok => pal.green_text,
                 };
-                let mut item = v_flex().w_full().p(px(12.0)).gap(px(4.0));
+                let mut item = v_flex().w_full().p(px(12.0)).gap(px(5.0));
                 if idx + 1 < total {
                     item = item.border_b_1().border_color(pal.divider);
                 }
@@ -1218,6 +1220,24 @@ fn render_diagnostics(
                             .text_color(pal.text_primary)
                             .child(format!("建议：{}", issue.suggestion)),
                     );
+                if !issue.evidence.trim().is_empty() {
+                    item = item.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(pal.card_subtle)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(10.5))
+                            .text_color(pal.text_muted)
+                            .child(format!(
+                                "日志证据：{}",
+                                crate::diagnostics::redact_sensitive(&issue.evidence)
+                            )),
+                    );
+                }
                 issue_card = issue_card.child(item);
             }
             root = root.child(section_title("检测到的问题", pal)).child(issue_card);
