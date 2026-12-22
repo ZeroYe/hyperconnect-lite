@@ -246,6 +246,18 @@ impl Control {
         serial
     }
 
+    pub(super) async fn send_handshake(
+        &mut self,
+        port: u16,
+        lanes: u8,
+        key: &[u8; 16],
+    ) -> Result<()> {
+        let serial = self.next_serial();
+        self.channel
+            .send(&express::handshake_with_serial(serial, port, lanes, key))
+            .await
+    }
+
     pub(super) async fn send_bytes(&mut self, payload: &[u8]) -> Result<()> {
         let serial = self.next_serial();
         self.channel.send(&express::bytes(serial, payload)).await

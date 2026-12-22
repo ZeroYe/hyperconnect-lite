@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Reproducible memory & CPU benchmark for mi-hyperconnect-rs (Windows).
+    Reproducible memory & CPU benchmark for HyperDrop (Windows).
 .DESCRIPTION
     Captures Working Set, Private Working Set (WorkingSet - Private), Commit Size (PrivateMemorySize64),
-    and cumulative CPU seconds for mi-hyperconnect.exe and any legacy/official Xiaomi interconnect processes.
+    and cumulative CPU seconds for hyperdrop.exe and any legacy/official Xiaomi interconnect processes.
     Recommended premise: run after 5 minutes idle post-boot or 60 seconds after closing Settings window.
 #>
 param(
@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "SilentlyContinue"
-$targetNames = @("mi-hyperconnect", "MiHyperConnectLite", "MiPcContinuity", "MiPcContinuityService", "micont_service", "MiHyperConnect")
+$targetNames = @("hyperdrop", "mi-hyperconnect", "MiHyperConnectLite", "MiPcContinuity", "MiPcContinuityService", "micont_service", "MiHyperConnect")
 
 function Get-Snapshot {
     $rows = @()
@@ -37,7 +37,7 @@ function Get-Snapshot {
     return $rows
 }
 
-Write-Host "=== Mi HyperConnect Memory Benchmark (Start) ===" -ForegroundColor Cyan
+Write-Host "=== HyperDrop Memory Benchmark (Start) ===" -ForegroundColor Cyan
 $s1 = Get-Snapshot
 if ($s1.Count -eq 0) {
     Write-Warning "No matching processes found."

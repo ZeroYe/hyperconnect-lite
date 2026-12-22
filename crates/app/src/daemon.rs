@@ -2,9 +2,9 @@
 //! multi-device simultaneous Lyra sessions (phone + tablet online together!),
 //! MiShare bidirectional transfer (with directory expansion), and centralized
 //! cross-device clipboard sync with zero idle churn.
-use mi_core::{
+use hyperdrop_core::{
     Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, QrLogin,
-    ServiceRegion, Session,
+    ServiceRegion, Session, TransferHistory, TransferRecord,
     clipboard::{Clipboard, ClipboardContent, ClipboardFile},
     discovery::{self, DeviceEndpoint, MdnsEvent, MdnsWatcher},
     identity::qr::fetch_user_profile,
@@ -38,6 +38,7 @@ pub enum DaemonCommand {
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
     UpdateConfig(AppConfig),
     UpdateWindowPos { is_send: bool, pos: [f32; 2] },
+    ClearHistory,
     StartService,
     Shutdown,
 }
@@ -57,6 +58,8 @@ pub struct TransferSnapshot {
     pub failed: bool,
     #[serde(default = "default_true")]
     pub show_popup: bool,
+    #[serde(default)]
+    pub peer_key: Option<PeerKey>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +69,9 @@ pub enum DaemonEvent {
     QrStatus(String),
     DevicesUpdated(Vec<DeviceEndpoint>),
     ConnectedPeersUpdated(Vec<PeerKey>),
+    HistoryUpdated(Vec<TransferRecord>),
+    ConfigUpdated(AppConfig),
+    NavigateTo(String),
     AppendSendFiles(Vec<PathBuf>),
     SessionState(String),
     TransferUpdated(Option<TransferSnapshot>),
@@ -137,10 +143,12 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub fn spawn_daemon_with_sink<F>(
     initial_config: AppConfig,
     on_event: F,
-    repaint: Option<(egui::Context, Arc<AtomicBool>)>,
+    repaint: Option<(WakeCallback, Arc<AtomicBool>)>,
 ) -> DaemonHandle
 where
     F: Fn(&DaemonEvent) + Send + Sync + Clone + 'static,
@@ -149,7 +157,7 @@ where
     let (evt_tx, evt_rx) = mpsc::channel::<DaemonEvent>();
 
     std::thread::Builder::new()
-        .name("mi-hyperconnect-runtime".into())
+        .name("hyperdrop-runtime".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -166,10 +174,10 @@ where
                 }
                 on_event(&ev);
                 let _ = evt_tx.send(ev);
-                if let Some((ctx, visible)) = &repaint
+                if let Some((wake, visible)) = &repaint
                     && visible.load(Ordering::Acquire)
                 {
-                    ctx.request_repaint();
+                    wake();
                 }
             };
 
@@ -177,7 +185,12 @@ where
                 let cache_dir = paths::data_dir().join("clipboard-cache");
                 prune_clipboard_cache(&cache_dir);
 
-                let cfg = Arc::new(Mutex::new(initial_config));
+                let cfg = Arc::new(Mutex::new(initial_config.clone()));
+                let history = Arc::new(Mutex::new(TransferHistory::load()));
+                emit(DaemonEvent::ConfigUpdated(initial_config));
+                emit(DaemonEvent::HistoryUpdated(
+                    lock_unpoisoned(&history).records.clone(),
+                ));
                 let store = AccountStore::default_store();
                 let mut active_account: Option<(AccountRecord, Account)> = None;
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
@@ -309,13 +322,13 @@ where
                     let dev_name = lock_unpoisoned(cfg_arc).device_name.clone();
                     let tx_c = done_tx.clone();
                     tokio::spawn(async move {
-                        let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
+                        let wlan = tokio::task::spawn_blocking(hyperdrop_core::transport::p2p_win::detect_windows_wlan)
                             .await
                             .ok()
                             .flatten();
                         let mut ep = ep;
                         if let Some(ref w) = wlan
-                            && let Some(wired_ip) = mi_core::discovery::prefer_other_interface_in_subnet(
+                            && let Some(wired_ip) = hyperdrop_core::discovery::prefer_other_interface_in_subnet(
                                 ep.ip,
                                 ep.local_ip,
                                 &w.interface_name,
@@ -329,7 +342,7 @@ where
                         }
                         let opts = ConnectOptions {
                             device_name: dev_name,
-                            wifi_capabilities: wlan.as_ref().map(|_| mi_core::WifiCapabilities::gc_capable()),
+                            wifi_capabilities: wlan.as_ref().map(|_| hyperdrop_core::WifiCapabilities::gc_capable()),
                             p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
                             ..Default::default()
                         };
@@ -338,7 +351,7 @@ where
                             .map_err(|e| format!("{e:#}"));
                         if let Ok(ref sess) = res {
                             if let Some(w) = wlan {
-                                mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
+                                hyperdrop_core::transport::p2p_win::spawn_inbound_p2p_handler(
                                     sess.clone(),
                                     w.interface_name,
                                     w.mac_address,
@@ -398,6 +411,7 @@ where
                                         ep.name.clone(),
                                         dev_name,
                                         cfg.clone(),
+                                        history.clone(),
                                         cb_state.clone(),
                                         emit.clone(),
                                     );
@@ -509,9 +523,9 @@ where
                                     }
                                 }
                                 MdnsEvent::NetworkChanged(new_ips) => {
-                                    let p2p_busy = mi_core::transport::p2p_win::is_p2p_busy();
+                                    let p2p_busy = hyperdrop_core::transport::p2p_win::is_p2p_busy();
                                     let has_direct = sessions.values().any(|p| {
-                                        p.session.link_kind() == Some(mi_core::session::LinkKind::Direct)
+                                        p.session.link_kind() == Some(hyperdrop_core::session::LinkKind::Direct)
                                     });
                                     if p2p_busy || has_direct {
                                         emit(DaemonEvent::Log(format!(
@@ -530,7 +544,7 @@ where
                                         .filter(|(_, p)| {
                                             !new_ips.contains(&p.endpoint.local_ip)
                                                 && !p2p_busy
-                                                && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
+                                                && p.session.link_kind() != Some(hyperdrop_core::session::LinkKind::Direct)
                                         })
                                         .map(|(&k, _)| k)
                                         .collect();
@@ -687,6 +701,7 @@ where
                                     schedule_connect(ep, acc, &cfg, &sessions, &mut connecting, &connect_backoff, &connect_done_tx, true);
                                 }
                                 DaemonCommand::SendFiles(ep, raw_paths) => {
+                                    let key = (ep.ip, ep.port);
                                     let Some((_, acc)) = active_account.clone() else {
                                         emit(DaemonEvent::Log("发送失败：请先登录小米账号。".into()));
                                         emit(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
@@ -698,16 +713,17 @@ where
                                             done: true,
                                             failed: true,
                                             show_popup: lock_unpoisoned(&cfg).show_transfer_popup,
+                                            peer_key: Some(key),
                                         })));
                                         continue;
                                     };
-                                    let key = (ep.ip, ep.port);
                                     let cached_live = sessions
                                         .get(&key)
                                         .filter(|p| !p.session.is_closed())
                                         .map(|p| p.session.clone());
                                     let device_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let cfg_s = cfg.clone();
+                                    let hist_s = history.clone();
                                     let emit_s = emit.clone();
                                     tokio::spawn(async move {
                                         let files = expand_send_paths(raw_paths);
@@ -722,15 +738,17 @@ where
                                                 done: true,
                                                 failed: true,
                                                 show_popup: lock_unpoisoned(&cfg_s).show_transfer_popup,
+                                                peer_key: Some(key),
                                             })));
                                             return;
                                         }
                                         let show_popup = lock_unpoisoned(&cfg_s).show_transfer_popup;
-                                        let first_name = files
-                                            .first()
-                                            .and_then(|p| p.file_name())
+                                        let first_path = files[0].clone();
+                                        let first_name = first_path
+                                            .file_name()
                                             .map(|n| n.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| "文件".into());
+                                        let total_file_count = files.len();
                                         let dir_label = format!("发送 → {}", ep.name);
                                         emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
                                             direction: dir_label.clone(),
@@ -741,6 +759,7 @@ where
                                             done: false,
                                             failed: false,
                                             show_popup,
+                                            peer_key: Some(key),
                                         })));
                                         let (sess, owns_session) = match cached_live {
                                             Some(s) => (s, false),
@@ -752,14 +771,29 @@ where
                                                     emit_s(DaemonEvent::Log(msg.clone()));
                                                     emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
                                                         direction: dir_label,
-                                                        filename: first_name,
+                                                        filename: first_name.clone(),
                                                         transferred: 0,
                                                         total: 1,
-                                                        status: msg,
+                                                        status: msg.clone(),
                                                         done: true,
                                                         failed: true,
                                                         show_popup: lock_unpoisoned(&cfg_s).show_transfer_popup,
+                                                        peer_key: Some(key),
                                                     })));
+                                                    record_history(
+                                                        &hist_s,
+                                                        &emit_s,
+                                                        TransferRecord::new(
+                                                            ep.name.clone(),
+                                                            first_name,
+                                                            first_path,
+                                                            total_file_count,
+                                                            0,
+                                                            true,
+                                                            true,
+                                                            msg,
+                                                        ),
+                                                    );
                                                     return;
                                                 }
                                             }
@@ -775,40 +809,95 @@ where
                                                 let task = mishare.send_files(target_files);
                                                 let mut events = task.subscribe();
                                                 let mut failed_err = None;
+                                                let mut completed = None;
                                                 while let Ok(ev) = events.recv().await {
-                                                    if let TransferEvent::Failed(ref err) = ev {
-                                                        failed_err = Some(err.clone());
-                                                    } else {
-                                                        let sp = lock_unpoisoned(&cf).show_transfer_popup;
-                                                        em(DaemonEvent::TransferUpdated(Some(map_transfer_event(&dl, &ev, sp))));
+                                                    match ev {
+                                                        TransferEvent::Failed(ref err) => {
+                                                            failed_err = Some(err.clone());
+                                                        }
+                                                        TransferEvent::Complete(ref summary) => {
+                                                            completed = Some(summary.clone());
+                                                            let sp = lock_unpoisoned(&cf).show_transfer_popup;
+                                                            em(DaemonEvent::TransferUpdated(Some(
+                                                                map_transfer_event(&dl, &ev, sp, Some(key)),
+                                                            )));
+                                                        }
+                                                        _ => {
+                                                            let sp = lock_unpoisoned(&cf).show_transfer_popup;
+                                                            em(DaemonEvent::TransferUpdated(Some(
+                                                                map_transfer_event(&dl, &ev, sp, Some(key)),
+                                                            )));
+                                                        }
                                                     }
                                                 }
-                                                failed_err
+                                                (completed, failed_err)
                                             }
                                         };
-                                        let mut err = send_once(sess.clone(), files.clone()).await;
+                                        let (mut completed, mut err) = send_once(sess.clone(), files.clone()).await;
                                         if owns_session {
                                             let _ = sess.close().await;
                                         } else if let Some(ref first_err) = err {
                                             tracing::warn!("send on cached session failed ({first_err}); retrying on fresh session");
                                             if let Ok(fresh) = Session::connect(&acc, &ep, ConnectOptions { device_name: device_name.clone(), ..Default::default() }).await {
-                                                err = send_once(fresh.clone(), files).await;
+                                                let res = send_once(fresh.clone(), files).await;
+                                                completed = res.0;
+                                                err = res.1;
                                                 let _ = fresh.close().await;
                                             }
                                         }
-                                        if let Some(err_msg) = err {
+                                        if let Some(summary) = completed {
+                                            let rec_name = summary
+                                                .files
+                                                .first()
+                                                .map(|f| f.info.name.clone())
+                                                .unwrap_or_else(|| first_name.clone());
+                                            let rec_path = summary
+                                                .files
+                                                .first()
+                                                .map(|f| f.path.clone())
+                                                .unwrap_or_else(|| first_path.clone());
+                                            record_history(
+                                                &hist_s,
+                                                &emit_s,
+                                                TransferRecord::new(
+                                                    ep.name.clone(),
+                                                    rec_name,
+                                                    rec_path,
+                                                    summary.files.len().max(total_file_count),
+                                                    summary.bytes,
+                                                    true,
+                                                    false,
+                                                    "",
+                                                ),
+                                            );
+                                        } else if let Some(err_msg) = err {
                                             tracing::error!("MiShare send failed: {err_msg}");
                                             emit_s(DaemonEvent::Log(format!("发送失败：{err_msg}")));
                                             emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
                                                 direction: dir_label,
-                                                filename: first_name,
+                                                filename: first_name.clone(),
                                                 transferred: 0,
                                                 total: 1,
-                                                status: err_msg,
+                                                status: err_msg.clone(),
                                                 done: true,
                                                 failed: true,
                                                 show_popup: lock_unpoisoned(&cfg_s).show_transfer_popup,
+                                                peer_key: Some(key),
                                             })));
+                                            record_history(
+                                                &hist_s,
+                                                &emit_s,
+                                                TransferRecord::new(
+                                                    ep.name.clone(),
+                                                    first_name,
+                                                    first_path,
+                                                    total_file_count,
+                                                    0,
+                                                    true,
+                                                    true,
+                                                    err_msg,
+                                                ),
+                                            );
                                         }
                                     });
                                 }
@@ -818,12 +907,13 @@ where
                                         let a = g.auto_start != new_cfg.auto_start;
                                         let s = g.show_shell_menu != new_cfg.show_shell_menu;
                                         // Preserve latest window positions owned by UpdateWindowPos so
-                                        // concurrent Settings and SendFiles processes never clobber each other.
+                                        // concurrent Main and SendFiles processes never clobber each other.
                                         new_cfg.settings_window_pos = g.settings_window_pos.or(new_cfg.settings_window_pos);
                                         new_cfg.send_window_pos = g.send_window_pos.or(new_cfg.send_window_pos);
                                         *g = new_cfg.clone();
                                         (a, s)
                                     };
+                                    emit(DaemonEvent::ConfigUpdated(new_cfg.clone()));
                                     tokio::task::spawn_blocking(move || {
                                         let _ = new_cfg.save();
                                         if autostart_changed {
@@ -848,6 +938,18 @@ where
                                     tokio::task::spawn_blocking(move || {
                                         let _ = snapshot_cfg.save();
                                     });
+                                }
+                                DaemonCommand::ClearHistory => {
+                                    let snapshot_hist = {
+                                        let mut g = lock_unpoisoned(&history);
+                                        g.clear();
+                                        g.clone()
+                                    };
+                                    emit(DaemonEvent::HistoryUpdated(Vec::new()));
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = snapshot_hist.save();
+                                    });
+                                    emit(DaemonEvent::Log("已清空传输历史记录。".into()));
                                 }
                                 DaemonCommand::StartService => {
                                     if !service_running {
@@ -925,12 +1027,28 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+fn record_history<F>(history: &Arc<Mutex<TransferHistory>>, emit: &F, record: TransferRecord)
+where
+    F: Fn(DaemonEvent),
+{
+    let snapshot = {
+        let mut g = lock_unpoisoned(history);
+        g.push(record);
+        g.clone()
+    };
+    emit(DaemonEvent::HistoryUpdated(snapshot.records.clone()));
+    tokio::task::spawn_blocking(move || {
+        let _ = snapshot.save();
+    });
+}
+
 fn spawn_peer_workers<F>(
     key: PeerKey,
     session: &Session,
     peer_label: String,
     device_name: String,
     cfg: Arc<Mutex<AppConfig>>,
+    history: Arc<Mutex<TransferHistory>>,
     cb_state: SharedClipboardState,
     emit: F,
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)
@@ -941,6 +1059,7 @@ where
     let mishare = MiShare::new(session.clone(), device_name);
     let sess_r = session.clone();
     let cfg_r = cfg.clone();
+    let hist_r = history.clone();
     let emit_r = emit.clone();
     let peer_r = peer_label.clone();
     let receive_task = tokio::spawn(async move {
@@ -949,9 +1068,15 @@ where
             if sess_r.is_closed() {
                 break;
             }
-            let dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
-            let _ = std::fs::create_dir_all(&dest);
-            let task = mishare.receive_files_with_mode(dest.clone(), true);
+            let cfg_dir = cfg_r.clone();
+            let task = mishare.receive_files_with_dir_resolver(
+                move || {
+                    let dir = lock_unpoisoned(&cfg_dir).receive_dir.clone();
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir
+                },
+                true,
+            );
             let mut events = task.subscribe();
             let mut session_ended = false;
             while let Ok(ev) = events.recv().await {
@@ -968,24 +1093,71 @@ where
                         session_ended = true;
                         break;
                     }
+                    let cur_dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
                     tracing::error!("MiShare receive failed ({peer_r}): {err}");
                     emit_r(DaemonEvent::Log(format!("接收失败 ({peer_r})：{err}")));
-                    if show_popup {
-                        emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
-                            &dir_label, &ev, true,
-                        ))));
-                    }
+                    emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
+                        &dir_label,
+                        &ev,
+                        show_popup,
+                        Some(key),
+                    ))));
+                    record_history(
+                        &hist_r,
+                        &emit_r,
+                        TransferRecord::new(
+                            peer_r.clone(),
+                            "接收失败",
+                            cur_dest,
+                            1,
+                            0,
+                            false,
+                            true,
+                            err.clone(),
+                        ),
+                    );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     break;
                 }
-                if show_popup {
-                    emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
-                        &dir_label, &ev, true,
-                    ))));
-                }
-                if let TransferEvent::Complete(_) = ev {
+                emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
+                    &dir_label,
+                    &ev,
+                    show_popup,
+                    Some(key),
+                ))));
+                if let TransferEvent::Complete(ref summary) = ev {
+                    let cur_dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
+                    let rec_name = summary
+                        .files
+                        .first()
+                        .map(|f| f.info.name.clone())
+                        .unwrap_or_else(|| "已接收文件".into());
+                    let rec_path = summary
+                        .files
+                        .first()
+                        .map(|f| f.path.clone())
+                        .unwrap_or_else(|| cur_dest.clone());
+                    let open_dir = summary
+                        .files
+                        .first()
+                        .and_then(|f| f.path.parent().map(|p| p.to_path_buf()))
+                        .unwrap_or(cur_dest);
+                    record_history(
+                        &hist_r,
+                        &emit_r,
+                        TransferRecord::new(
+                            peer_r.clone(),
+                            rec_name,
+                            rec_path,
+                            summary.files.len(),
+                            summary.bytes,
+                            false,
+                            false,
+                            "",
+                        ),
+                    );
                     if lock_unpoisoned(&cfg_r).auto_open_folder_on_receive {
-                        let _ = open::that(&dest);
+                        let _ = open::that(&open_dir);
                     }
                     break;
                 }
@@ -1277,7 +1449,12 @@ where
     })
 }
 
-fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> TransferSnapshot {
+fn map_transfer_event(
+    direction: &str,
+    ev: &TransferEvent,
+    show_popup: bool,
+    peer_key: Option<PeerKey>,
+) -> TransferSnapshot {
     match ev {
         TransferEvent::Preparing => TransferSnapshot {
             direction: direction.into(),
@@ -1288,6 +1465,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: false,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::WaitingForIncoming => TransferSnapshot {
             direction: direction.into(),
@@ -1298,6 +1476,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: false,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::WaitingForPhone => TransferSnapshot {
             direction: direction.into(),
@@ -1308,6 +1487,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: false,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::Offer(files) => TransferSnapshot {
             direction: direction.into(),
@@ -1321,6 +1501,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: false,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::Progress {
             filename,
@@ -1337,6 +1518,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: false,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::FileComplete(f) => TransferSnapshot {
             direction: direction.into(),
@@ -1347,6 +1529,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: false,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::Complete(s) => TransferSnapshot {
             direction: direction.into(),
@@ -1357,6 +1540,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: true,
             failed: false,
             show_popup,
+            peer_key,
         },
         TransferEvent::Cancelled => TransferSnapshot {
             direction: direction.into(),
@@ -1367,6 +1551,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: true,
             failed: true,
             show_popup,
+            peer_key,
         },
         TransferEvent::Failed(e) => TransferSnapshot {
             direction: direction.into(),
@@ -1377,6 +1562,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> 
             done: true,
             failed: true,
             show_popup,
+            peer_key,
         },
     }
 }

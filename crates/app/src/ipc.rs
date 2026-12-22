@@ -1,13 +1,18 @@
 //! Authenticated local loopback IPC between the lightweight `--daemon` host
-//! (tray + Tokio core + native popups) and the on-demand `--settings` GUI process.
-use crate::daemon::{DaemonCommand, DaemonEvent, DaemonHandle};
+//! (tray + Tokio core + native popups) and the on-demand GPUI Main / Send windows.
+use crate::daemon::{DaemonCommand, DaemonEvent, DaemonHandle, WakeCallback};
 use anyhow::{Context, Result};
+use hyperdrop_core::{AppConfig, TransferRecord};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::PathBuf,
-    sync::mpsc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -26,7 +31,7 @@ pub struct IpcEndpoint {
 struct AuthHello {
     auth: String,
     #[serde(default)]
-    show_only: bool,
+    navigate_main: Option<String>,
     #[serde(default)]
     open_send: bool,
     #[serde(default)]
@@ -36,7 +41,7 @@ struct AuthHello {
 }
 
 pub fn ipc_file() -> PathBuf {
-    mi_core::paths::data_dir().join("daemon.ipc")
+    hyperdrop_core::paths::data_dir().join("daemon.ipc")
 }
 
 pub fn load_endpoint() -> Option<IpcEndpoint> {
@@ -46,20 +51,22 @@ pub fn load_endpoint() -> Option<IpcEndpoint> {
 
 pub fn save_endpoint(ep: &IpcEndpoint) -> Result<()> {
     let json = serde_json::to_vec(ep)?;
-    mi_core::common::write_private_file_sync(&ipc_file(), &json)
+    hyperdrop_core::common::write_private_file_sync(&ipc_file(), &json)
 }
 
 pub fn remove_endpoint() {
     let _ = std::fs::remove_file(ipc_file());
 }
 
-/// Shared state kept by the daemon so newly opened `--settings` windows receive
-/// immediate account/devices/log context without waiting for the next event.
+/// Shared state kept by the daemon so newly opened Main / Send windows receive
+/// immediate account, devices, history, config, and log context on frame 1.
 #[derive(Default)]
 pub struct DaemonSnapshot {
-    pub account: Option<mi_core::AccountRecord>,
-    pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
+    pub account: Option<hyperdrop_core::AccountRecord>,
+    pub devices: Vec<hyperdrop_core::discovery::DeviceEndpoint>,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
+    pub history: Vec<TransferRecord>,
+    pub config: Option<AppConfig>,
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
     pub logs: std::collections::VecDeque<String>,
@@ -71,6 +78,8 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(a) => self.account = a.clone(),
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
+            DaemonEvent::HistoryUpdated(h) => self.history = h.clone(),
+            DaemonEvent::ConfigUpdated(c) => self.config = Some(c.clone()),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
@@ -87,7 +96,11 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
+            DaemonEvent::HistoryUpdated(self.history.clone()),
         ];
+        if let Some(cfg) = &self.config {
+            out.push(DaemonEvent::ConfigUpdated(cfg.clone()));
+        }
         if !self.session_state.is_empty() {
             out.push(DaemonEvent::SessionState(self.session_state.clone()));
         }
@@ -101,9 +114,9 @@ impl DaemonSnapshot {
 pub async fn run_server(
     cmd_tx: tmpsc::Sender<DaemonCommand>,
     bcast_tx: broadcast::Sender<DaemonEvent>,
-    snapshot: std::sync::Arc<std::sync::Mutex<DaemonSnapshot>>,
-    on_show_settings: impl Fn() + Send + Sync + 'static,
-    on_show_send: impl Fn(&[PathBuf]) + Send + Sync + 'static,
+    snapshot: Arc<Mutex<DaemonSnapshot>>,
+    on_open_main: impl Fn(&str) + Send + Sync + 'static,
+    on_open_send: impl Fn(&[PathBuf]) + Send + Sync + 'static,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
@@ -112,9 +125,10 @@ pub async fn run_server(
         port,
         token: token.clone(),
     })?;
-    let on_show = std::sync::Arc::new(on_show_settings);
-    let on_send = std::sync::Arc::new(on_show_send);
-    let send_clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let on_main = Arc::new(on_open_main);
+    let on_send = Arc::new(on_open_send);
+    let main_clients = Arc::new(AtomicUsize::new(0));
+    let send_clients = Arc::new(AtomicUsize::new(0));
     tracing::info!("daemon IPC listening on 127.0.0.1:{port}");
 
     loop {
@@ -130,8 +144,9 @@ pub async fn run_server(
         let mut rx = bcast_tx.subscribe();
         let bcast_fwd = bcast_tx.clone();
         let snapshot = snapshot.clone();
-        let on_show = on_show.clone();
+        let on_main = on_main.clone();
         let on_send = on_send.clone();
+        let main_clients = main_clients.clone();
         let send_clients = send_clients.clone();
         tokio::spawn(async move {
             let (read_half, mut write_half) = stream.into_split();
@@ -153,13 +168,18 @@ pub async fn run_server(
                 tracing::warn!("IPC rejected unauthorized client");
                 return;
             }
-            if hello.show_only {
-                on_show();
+            if let Some(target_page) = hello.navigate_main {
+                if main_clients.load(Ordering::Acquire) > 0 {
+                    let _ = bcast_fwd.send(DaemonEvent::NavigateTo(target_page.clone()));
+                    let _ = crate::win32_window::focus_existing_window_by_title("HyperDrop");
+                } else {
+                    on_main(&target_page);
+                }
                 return;
             }
             if hello.open_send {
                 if !hello.append_files.is_empty() {
-                    if send_clients.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    if send_clients.load(Ordering::Acquire) == 0 {
                         let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         for p in &hello.append_files {
                             if !g.pending_send_files.contains(p) {
@@ -167,18 +187,22 @@ pub async fn run_server(
                             }
                         }
                     } else {
-                        let _ = bcast_fwd.send(DaemonEvent::AppendSendFiles(hello.append_files.clone()));
+                        let _ =
+                            bcast_fwd.send(DaemonEvent::AppendSendFiles(hello.append_files.clone()));
                     }
                 }
                 on_send(&hello.append_files);
                 return;
             }
-            let _send_client_guard = if hello.is_send_client {
-                send_clients.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                Some(SendClientGuard(send_clients.clone()))
+
+            let _client_guard = if hello.is_send_client {
+                send_clients.fetch_add(1, Ordering::AcqRel);
+                ClientCountGuard(send_clients.clone())
             } else {
-                None
+                main_clients.fetch_add(1, Ordering::AcqRel);
+                ClientCountGuard(main_clients.clone())
             };
+
             let init_events = {
                 let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut evs = g.events();
@@ -236,8 +260,8 @@ pub async fn run_server(
     }
 }
 
-/// Ask an already-running daemon to open/focus the settings window.
-pub fn ping_existing_show() -> bool {
+/// Ask an already-running daemon to focus the Main window and navigate to `page`.
+pub fn ping_existing_main(page: &str) -> bool {
     let Some(ep) = load_endpoint() else {
         return false;
     };
@@ -248,7 +272,7 @@ pub fn ping_existing_show() -> bool {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
     let hello = AuthHello {
         auth: ep.token,
-        show_only: true,
+        navigate_main: Some(page.to_string()),
         open_send: false,
         is_send_client: false,
         append_files: Vec::new(),
@@ -273,7 +297,7 @@ pub fn ping_existing_send(files: &[PathBuf]) -> bool {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     let hello = AuthHello {
         auth: ep.token,
-        show_only: false,
+        navigate_main: None,
         open_send: true,
         is_send_client: false,
         append_files: files.to_vec(),
@@ -286,8 +310,8 @@ pub fn ping_existing_send(files: &[PathBuf]) -> bool {
     false
 }
 
-/// Connect the GUI client to a running daemon, returning a drop-in `DaemonHandle`.
-pub fn connect_client(repaint: egui::Context, is_send_client: bool) -> Result<DaemonHandle> {
+/// Connect a GUI client to the running daemon, returning a drop-in `DaemonHandle`.
+pub fn connect_client(wake: WakeCallback, is_send_client: bool) -> Result<DaemonHandle> {
     let ep = load_endpoint().context("missing daemon.ipc endpoint")?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))
@@ -295,7 +319,7 @@ pub fn connect_client(repaint: egui::Context, is_send_client: bool) -> Result<Da
     let _ = stream.set_nodelay(true);
     let hello = AuthHello {
         auth: ep.token,
-        show_only: false,
+        navigate_main: None,
         open_send: false,
         is_send_client,
         append_files: Vec::new(),
@@ -330,7 +354,7 @@ pub fn connect_client(repaint: egui::Context, is_send_client: bool) -> Result<Da
                     if evt_tx.send(ev).is_err() {
                         break;
                     }
-                    repaint.request_repaint();
+                    wake();
                 }
             }
         })?;
@@ -359,15 +383,16 @@ pub fn spawn_daemon_detached() -> Result<()> {
     Ok(())
 }
 
-pub fn spawn_settings_window() {
-    if crate::win32_window::focus_existing_window_by_title("小米互联轻量版") {
+pub fn spawn_main_window(page: &str) {
+    if crate::win32_window::focus_existing_window_by_title("HyperDrop") {
+        let _ = ping_existing_main(page);
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--settings");
+    cmd.args(["--page", page]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -380,7 +405,7 @@ pub fn spawn_settings_window() {
 }
 
 pub fn spawn_send_window(files: &[PathBuf]) {
-    if crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版") {
+    if crate::win32_window::focus_existing_window_by_title("用 HyperDrop 发送") {
         if !files.is_empty() {
             let _ = ping_existing_send(files);
         }
@@ -405,24 +430,21 @@ pub fn spawn_send_window(files: &[PathBuf]) {
     let _ = cmd.spawn();
 }
 
-struct SendClientGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-impl Drop for SendClientGuard {
+struct ClientCountGuard(Arc<AtomicUsize>);
+impl Drop for ClientCountGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-pub fn ensure_daemon_and_connect(
-    repaint: egui::Context,
-    is_send_client: bool,
-) -> Result<DaemonHandle> {
-    if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
+pub fn ensure_daemon_and_connect(wake: WakeCallback, is_send_client: bool) -> Result<DaemonHandle> {
+    if let Ok(h) = connect_client(wake.clone(), is_send_client) {
         return Ok(h);
     }
     spawn_daemon_detached()?;
-    for _ in 0..30 {
+    for _ in 0..35 {
         std::thread::sleep(Duration::from_millis(80));
-        if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
+        if let Ok(h) = connect_client(wake.clone(), is_send_client) {
             return Ok(h);
         }
     }

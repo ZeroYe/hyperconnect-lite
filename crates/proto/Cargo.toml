@@ -1,10 +1,10 @@
 [package]
-name = "mi-proto"
+name = "hyperdrop-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Cross-platform pure-Rust Lyra / HyperConnect wire schemas (prost) and framing codecs"
+description = "HyperDrop pure-Rust Lyra / HyperConnect wire schemas (prost) and framing codecs"
 
 [dependencies]
 aes-gcm.workspace = true

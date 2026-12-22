@@ -1401,7 +1401,7 @@ mod imp {
         let _ = std::thread::Builder::new()
             .name("mi-native-popup".into())
             .spawn(move || {
-                let class_name = wide("MiHyperConnectPopupWnd");
+                let class_name = wide("HyperDropPopupWnd");
                 unsafe {
                     let inst = GetModuleHandleW(core::ptr::null());
                     let wc = WndClassW {

@@ -1,38 +1,15 @@
-//! Native Win32 window drag & Windows 11 DWM rounded corners (zero new crates).
-//! Bypasses winit 0.30's async PostMessageW(&stack_points) dragging issue.
+//! Native Win32 window helpers (DPI awareness, virtual screen clamping, console attach, focus).
+//! Window dragging and rounded corners are handled natively by GPUI + TitleBar.
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use eframe::Frame;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-    const HTCAPTION: usize = 2;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWCP_ROUND: u32 = 2;
-    const DWMWA_BORDER_COLOR: u32 = 34;
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
 
     unsafe extern "system" {
-        fn ReleaseCapture() -> i32;
-        fn GetCursorPos(lp_point: *mut Point) -> i32;
-        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            dw_attribute: u32,
-            pv_attribute: *const core::ffi::c_void,
-            cb_attribute: u32,
-        ) -> i32;
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
@@ -66,7 +43,11 @@ mod imp {
         let margin = 40.0;
         let max_x = (vx + vw - win_w.min(vw * 0.5).max(margin)).max(vx);
         let max_y = (vy + vh - win_h.min(vh * 0.5).max(margin)).max(vy);
-        if x < vx - win_w + margin || x > vx + vw - margin || y < vy - 10.0 || y > vy + vh - margin {
+        if x < vx - win_w + margin
+            || x > vx + vw - margin
+            || y < vy - 10.0
+            || y > vy + vh - margin
+        {
             return None;
         }
         Some([x.clamp(vx, max_x), y.clamp(vy, max_y)])
@@ -108,54 +89,12 @@ mod imp {
             true
         }
     }
-
-    fn extract_hwnd(frame: &Frame) -> Option<isize> {
-        let handle = frame.window_handle().ok()?;
-        match handle.as_raw() {
-            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-            _ => None,
-        }
-    }
-
-    pub fn apply_rounded_corners(frame: &Frame) {
-        if let Some(hwnd) = extract_hwnd(frame) {
-            let pref: u32 = DWMWCP_ROUND;
-            // COLORREF is 0x00BBGGRR for #CBD5E1 (203, 213, 225)
-            let border: u32 = 0x00E1D5CB;
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&pref as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    (&border as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
-            }
-        }
-    }
-
-    pub fn begin_drag(frame: &Frame) {
-        if let Some(hwnd) = extract_hwnd(frame) {
-            let mut pt = Point { x: 0, y: 0 };
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-                let _ = ReleaseCapture();
-                let lparam = ((pt.y as isize) << 16) | ((pt.x as isize) & 0xFFFF);
-                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, lparam);
-            }
-        }
-    }
 }
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
-    enable_dpi_awareness, focus_existing_window_by_title,
+    attach_parent_console, clamp_pos_to_virtual_screen, enable_dpi_awareness,
+    focus_existing_window_by_title,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -167,13 +106,7 @@ pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], _win_w: f32, _win_h: f32) -> O
 pub fn enable_dpi_awareness() {}
 
 #[cfg(not(target_os = "windows"))]
-pub fn apply_rounded_corners(_frame: &eframe::Frame) {}
-
-#[cfg(not(target_os = "windows"))]
 pub fn attach_parent_console() {}
-
-#[cfg(not(target_os = "windows"))]
-pub fn begin_drag(_frame: &eframe::Frame) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn focus_existing_window_by_title(_title: &str) -> bool {
